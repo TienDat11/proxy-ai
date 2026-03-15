@@ -21,6 +21,7 @@
 const { buildUpstreamRequest } = require('./provider');
 const { getNextFallback } = require('./model-mapper');
 const { shouldTriggerFallback, markDown } = require('./fallback');
+const config = require('../config');
 const logger = require('../logging/logger');
 
 /**
@@ -46,8 +47,10 @@ async function streamWithResilience(params) {
     failedModels = new Set(),
   } = params;
 
-  const keepAliveMs = 15000; // 15s heartbeat
-  const idleTimeoutMs = 60000; // 60s no data → consider dead
+  // Config-driven stream settings
+  const streamingConfig = config.streaming || {};
+  const keepAliveMs = streamingConfig.keepAliveIntervalMs || 15000;
+  const idleTimeoutMs = streamingConfig.idleTimeoutMs || 60000;
   const requestId = tracker?.requestId || 'unknown';
 
   logger.info({

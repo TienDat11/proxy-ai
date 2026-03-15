@@ -82,8 +82,8 @@ function buildUpstreamRequest({ provider, path, model, body, headers, stream = t
     upstreamHeaders['anthropic-beta'] = headers['anthropic-beta'];
   }
 
-  // Get optional agent for connection reuse
-  const agent = getAgent ? getAgent(url) : null;
+  // Get optional agent for connection reuse (feature-flagged)
+  const agent = config.enableKeepAlive && getAgent ? getAgent(url) : null;
 
   // Body size bucket for telemetry
   const bodySize = JSON.stringify(upstreamBody).length;
