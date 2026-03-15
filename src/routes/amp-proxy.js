@@ -71,7 +71,15 @@ function googleBodyToAnthropic(googleBody) {
   const systemParts = googleBody.systemInstruction?.parts || [];
   const system = systemParts.map(p => p.text || '').join('').trim() || undefined;
 
+  // Tool ID correlation map: functionCall.name → tool_use.id
+  // Ensures matching functionResponse uses the same ID
+  const toolIdMap = new Map();
+
+  // Generate a deterministic tool ID based on function name and position
+  const generateToolId = (name, index) => `call_${name}_${index}`;
+
   // Convert contents (handling text, functionCall, functionResponse parts)
+  let toolCallIndex = 0;
   const messages = (googleBody.contents || []).map(c => {
     const role = c.role === 'model' ? 'assistant' : 'user';
     const parts = c.parts || [];
@@ -85,9 +93,12 @@ function googleBodyToAnthropic(googleBody) {
       if (p.functionCall) {
         partsHistogram.functionCall++;
         // Model generated a tool call → Anthropic tool_use
+        // Use deterministic ID based on function name and call index
+        const toolId = generateToolId(p.functionCall.name, toolCallIndex++);
+        toolIdMap.set(p.functionCall.name, toolId);
         return {
           type:  'tool_use',
-          id:    `call_${p.functionCall.name}_${Date.now()}`,
+          id:    toolId,
           name:  p.functionCall.name,
           input: p.functionCall.args || {},
         };
@@ -95,9 +106,11 @@ function googleBodyToAnthropic(googleBody) {
       if (p.functionResponse) {
         partsHistogram.functionResponse++;
         // Tool result returned by user → Anthropic tool_result
+        // Use the same ID that was generated for the matching functionCall
+        const toolUseId = toolIdMap.get(p.functionResponse.name) || generateToolId(p.functionResponse.name, 0);
         return {
           type:        'tool_result',
-          tool_use_id: `call_${p.functionResponse.name}_${Date.now()}`,
+          tool_use_id: toolUseId,
           content:     JSON.stringify(p.functionResponse.response || {}),
         };
       }
@@ -186,11 +199,23 @@ function anthropicToGoogleJson(anthropicJson, model) {
   }
   if (parts.length === 0) parts.push({ text: '' });
 
+  // Map Anthropic stop_reason → Google finishReason
+  // Anthropic: end_turn, max_tokens, stop_sequence, tool_use
+  // Google: STOP, MAX_TOKENS, SAFETY, RECITATION, OTHER
+  let finishReason = 'STOP';
+  if (anthropicJson.stop_reason === 'max_tokens') {
+    finishReason = 'MAX_TOKENS';
+  } else if (anthropicJson.stop_reason === 'tool_use') {
+    finishReason = 'STOP'; // Google uses STOP for tool calls, indicates model finished
+  } else if (anthropicJson.stop_reason === 'end_turn') {
+    finishReason = 'STOP';
+  }
+
   const usage = anthropicJson.usage || {};
   return {
     candidates: [{
       content:      { role: 'model', parts },
-      finishReason: anthropicJson.stop_reason === 'tool_use' ? 'STOP' : 'STOP',
+      finishReason,
       index:        0,
       safetyRatings: [],
     }],
@@ -1002,15 +1027,32 @@ async function handleGoogleGenerate(req, res, googleModel, isStreaming, googleOp
         if (!line.startsWith('data: ')) return;
         const jsonStr = line.slice(6).trim();
         if (!jsonStr || jsonStr === '[DONE]') return;
-        let evt; try { evt = JSON.parse(jsonStr); } catch { return; }
+        let evt; try { evt = JSON.parse(jsonStr); } catch {
+          logger.warn({ event: 'google_stream_parse_error', line: line.substring(0, 100) });
+          return;
+        }
 
         if (evt.type === 'message_start') tracker.markTTFB();
 
-        if (evt.type === 'content_block_delta' && evt.delta?.type === 'text_delta') {
-          const chunk = { candidates: [{ content: { role: 'model', parts: [{ text: evt.delta.text || '' }] }, index: 0 }] };
-          if (!res.writableEnded) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        if (evt.type === 'content_block_delta') {
+          if (evt.delta?.type === 'text_delta') {
+            const chunk = { candidates: [{ content: { role: 'model', parts: [{ text: evt.delta.text || '' }] }, index: 0 }] };
+            if (!res.writableEnded) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+          } else if (evt.delta?.type === 'input_json_delta') {
+            // Tool input partial JSON - log for debugging but don't send to client
+            // Google SSE format doesn't have a direct equivalent for partial JSON
+            logger.debug({ event: 'google_stream_tool_delta', index: evt.index, partial_json: evt.delta?.partial_json?.substring(0, 50) });
+          }
+        } else if (evt.type === 'content_block_start' && evt.content_block?.type === 'tool_use') {
+          // Tool use started - log for correlation
+          logger.info({ event: 'google_stream_tool_start', name: evt.content_block.name, id: evt.content_block.id });
+        } else if (evt.type === 'content_block_stop') {
+          // Content block finished - could be tool_use completion
+          logger.debug({ event: 'google_stream_block_stop', index: evt.index });
         } else if (evt.type === 'message_stop') {
-          const finalChunk = { candidates: [{ content: { role: 'model', parts: [{ text: '' }] }, finishReason: 'STOP', index: 0 }] };
+          const finishReason = evt.message?.stop_reason === 'tool_use' ? 'STOP' :
+                               evt.message?.stop_reason === 'max_tokens' ? 'MAX_TOKENS' : 'STOP';
+          const finalChunk = { candidates: [{ content: { role: 'model', parts: [{ text: '' }] }, finishReason, index: 0 }] };
           if (!res.writableEnded) res.write(`data: ${JSON.stringify(finalChunk)}\n\n`);
         }
       };
