@@ -998,38 +998,29 @@ async function handleGoogleGenerate(req, res, googleModel, isStreaming, googleOp
 
   } else {
     // Non-streaming: fetch Anthropic response → translate to Google JSON
-    try {
-      const { url, options } = buildUpstreamRequest({
-        provider: provider.name,
-        path:     '/v1/messages',
-        model,
-        body:     { ...optimizedBody, stream: false },
-        headers:  {},
-        stream:   false,
-        signal:   AbortSignal.timeout(timeoutMs),
-      });
+    const response = await proxyNonStreaming({
+      provider:  provider.name,
+      path:      '/v1/messages',
+      model,
+      chain,
+      body:      optimizedBody,
+      headers:   {},
+      role:      detected.role,
+      timeoutMs,
+      tracker,
+    });
 
-      const upstream = await fetch(url, options);
-      const text     = await upstream.text();
-
-      if (!upstream.ok) {
-        logger.error({ event: 'google_upstream_error', status: upstream.status, body: text.substring(0, 200) });
-        return res.status(502).json({ error: { code: 502, message: 'Upstream error', status: 'INTERNAL' } });
-      }
-
-      const anthropicJson  = JSON.parse(text);
-      const googleResponse = anthropicToGoogleJson(anthropicJson, model);
-
-      tracker.markComplete(1);
-      logger.info({ event: 'google_api_success', role: detected.role, model });
-      return res.json(googleResponse);
-
-    } catch (err) {
-      logger.error({ event: 'google_api_error', error: err.message });
-      if (!res.headersSent) {
-        return res.status(502).json({ error: { code: 502, message: err.message, status: 'INTERNAL' } });
-      }
+    if (response.status !== 200) {
+      logger.error({ event: 'google_upstream_error', status: response.status, body: response.body.substring(0, 200) });
+      return res.status(response.status).send(response.body);
     }
+
+    const anthropicJson  = JSON.parse(response.body);
+    const googleResponse = anthropicToGoogleJson(anthropicJson, model);
+
+    tracker.markComplete(1);
+    logger.info({ event: 'google_api_success', role: detected.role, model });
+    return res.json(googleResponse);
   }
 }
 
@@ -1251,8 +1242,10 @@ async function runAIRoutingPipeline({ res, req, detected, chain, primaryModel, m
           provider:  provider.name,
           path:      '/v1/messages',
           model,
+          chain,
           body:      optimizedBody,
           headers:   req.headers,
+          role:      detected.role,
           timeoutMs,
           tracker,
         });
@@ -1297,8 +1290,10 @@ async function runAIRoutingPipeline({ res, req, detected, chain, primaryModel, m
           provider:  provider.name,
           path:      '/v1/messages',
           model,
+          chain,
           body:      optimizedBody,
           headers:   req.headers,
+          role:      detected.role,
           timeoutMs,
           tracker,
         });
