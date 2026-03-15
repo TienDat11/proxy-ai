@@ -561,7 +561,26 @@ async function doWebSearch(query) {
  * Response format AMP expects: { results: [{ title, url, snippet, content }], query }
  */
 async function handleWebSearch2(req, res) {
-  const query = req.body?.query || req.body?.q || req.body?.searchQuery || '';
+  // DEBUG — log toàn bộ request để tìm field name thực tế AMP gửi
+  logger.info({
+    event:      'debug_websearch2_raw',
+    urlQuery:   req.query,
+    bodyKeys:   req.body ? Object.keys(req.body) : [],
+    bodyRaw:    req.body,
+    queryParam: req.query.webSearch2,
+  });
+
+  // Thử tất cả field names phổ biến + lấy từ URL query param nếu có giá trị
+  const query = (req.query.webSearch2 && req.query.webSearch2 !== '' ? req.query.webSearch2 : '') ||
+    req.body?.query       ||
+    req.body?.q           ||
+    req.body?.searchQuery ||
+    req.body?.text        ||
+    req.body?.search      ||
+    req.body?.keyword     ||
+    req.body?.keywords    ||
+    req.body?.term        ||
+    '';
 
   logger.info({
     event:  'websearch2_intercept',
