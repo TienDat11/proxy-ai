@@ -26,6 +26,7 @@ const { isGeminiModel,
         geminiStream,
         geminiRequest }         = require('../core/gemini-provider');
 const { optimizeRequest }       = require('../core/request-optimizer');
+const { buildUpstreamRequest }  = require('../core/provider');
 const RequestTracker            = require('../logging/request-tracker');
 const logger                    = require('../logging/logger');
 
@@ -87,6 +88,353 @@ function translateResponsesToAnthropic(body, model) {
     temperature: body.temperature,
     tools:       body.tools,
   };
+}
+
+// ─── Format translation: Anthropic Messages API → OpenAI Responses API ────────
+
+/**
+ * Translate a non-streaming Anthropic Messages API response to OpenAI Responses API format.
+ *
+ * @param {object} anthropicJson - Parsed Anthropic response JSON
+ * @param {string} model         - Model name to echo back
+ * @returns {object} OpenAI Responses API response object
+ */
+function translateAnthropicToResponses(anthropicJson, model) {
+  const respId = `resp_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+  const msgId  = `msg_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+
+  // Extract text from Anthropic content array
+  let text = '';
+  if (Array.isArray(anthropicJson.content)) {
+    for (const block of anthropicJson.content) {
+      if (block.type === 'text') {
+        text += block.text;
+      }
+    }
+  }
+
+  // Extract usage
+  const usage = anthropicJson.usage || {};
+  const inputTokens  = usage.input_tokens  || 0;
+  const outputTokens = usage.output_tokens || 0;
+
+  return {
+    id:     respId,
+    object: 'realtime.response',
+    model,
+    status: 'completed',
+    output: [{
+      type:    'message',
+      id:      msgId,
+      status:  'completed',
+      role:    'assistant',
+      content: [{
+        type:        'output_text',
+        text,
+        annotations: [],
+      }],
+    }],
+    usage: {
+      input_tokens:  inputTokens,
+      output_tokens: outputTokens,
+      total_tokens:  inputTokens + outputTokens,
+    },
+  };
+}
+
+/**
+ * Stream a Ramclouds Anthropic-format SSE response and emit it as OpenAI Responses API SSE.
+ *
+ * @param {object} params
+ * @param {import('express').Response} params.res         - Express response
+ * @param {string}  params.model        - Model name
+ * @param {object}  params.optimizedBody - Anthropic-format request body (already optimized)
+ * @param {object}  params.provider     - Provider object from config.getPrimaryProvider()
+ * @param {number}  params.timeoutMs    - Total timeout in ms
+ * @param {object}  params.tracker      - RequestTracker instance
+ */
+async function streamAnthropicAsResponses({ res, model, optimizedBody, provider, timeoutMs, tracker }) {
+  const requestId = tracker?.requestId || 'unknown';
+
+  const respId = `resp_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+  const msgId  = `msg_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+
+  // Set SSE headers
+  if (!res.headersSent) {
+    res.writeHead(200, {
+      'Content-Type':  'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      'Connection':    'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'Access-Control-Allow-Origin': '*',
+    });
+  }
+
+  // Keep-alive heartbeat
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) res.write(': heartbeat\n\n');
+  }, 15_000);
+
+  // Abort controller for total timeout
+  const controller = new AbortController();
+  const totalTimeout = setTimeout(() => {
+    logger.warn({ event: 'responses_stream_total_timeout', requestId, model, timeoutMs });
+    controller.abort();
+  }, timeoutMs);
+
+  /**
+   * Write a single OpenAI Responses API SSE event.
+   * @param {string} eventType
+   * @param {object} data
+   */
+  function writeEvent(eventType, data) {
+    if (!res.writableEnded) {
+      res.write(`event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`);
+    }
+  }
+
+  let fullText   = '';
+  let inputTokens  = 0;
+  let outputTokens = 0;
+  let preambleEmitted = false;
+
+  try {
+    // Build request to Ramclouds
+    const { url, options } = buildUpstreamRequest({
+      provider: provider.name,
+      path:     '/v1/messages',
+      model,
+      body:     optimizedBody,
+      headers:  {},       // no original headers needed; auth is in provider config
+      stream:   true,
+      signal:   controller.signal,
+    });
+
+    tracker?.markTTFBStart();
+    const upstream = await fetch(url, options);
+    tracker?.markTTFB();
+
+    if (!upstream.ok) {
+      const errorBody = await upstream.text().catch(() => '');
+      logger.error({ event: 'responses_stream_upstream_error', requestId, model, status: upstream.status, errorBody: errorBody.substring(0, 500) });
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ type: 'error', error: { type: 'upstream_error', message: `Upstream HTTP ${upstream.status}` } })}\n\n`);
+        res.end();
+      }
+      return;
+    }
+
+    // Parse Anthropic SSE line-by-line
+    const reader = upstream.body.getReader ? upstream.body.getReader() : null;
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    async function processLine(line) {
+      if (!line.startsWith('data: ')) return;
+      const jsonStr = line.slice(6).trim();
+      if (!jsonStr || jsonStr === '[DONE]') return;
+
+      let evt;
+      try {
+        evt = JSON.parse(jsonStr);
+      } catch (e) {
+        return; // ignore malformed lines
+      }
+
+      const type = evt.type;
+
+      if (type === 'message_start') {
+        // Emit preamble: response.created, output_item.added, content_part.added
+        const usage = evt.message?.usage || {};
+        inputTokens = usage.input_tokens || 0;
+
+        writeEvent('response.created', {
+          type: 'response.created',
+          response: {
+            id:     respId,
+            object: 'realtime.response',
+            model,
+            status: 'in_progress',
+            output: [],
+            usage:  null,
+          },
+        });
+
+        writeEvent('response.output_item.added', {
+          type:         'response.output_item.added',
+          output_index: 0,
+          item: {
+            type:    'message',
+            id:      msgId,
+            status:  'in_progress',
+            role:    'assistant',
+            content: [],
+          },
+        });
+
+        writeEvent('response.content_part.added', {
+          type:          'response.content_part.added',
+          item_id:       msgId,
+          output_index:  0,
+          content_index: 0,
+          part: {
+            type:        'output_text',
+            text:        '',
+            annotations: [],
+          },
+        });
+
+        preambleEmitted = true;
+
+      } else if (type === 'content_block_start') {
+        // Emit preamble if message_start was somehow skipped
+        if (!preambleEmitted) {
+          writeEvent('response.created', {
+            type: 'response.created',
+            response: { id: respId, object: 'realtime.response', model, status: 'in_progress', output: [], usage: null },
+          });
+          writeEvent('response.output_item.added', {
+            type: 'response.output_item.added', output_index: 0,
+            item: { type: 'message', id: msgId, status: 'in_progress', role: 'assistant', content: [] },
+          });
+          writeEvent('response.content_part.added', {
+            type: 'response.content_part.added', item_id: msgId, output_index: 0, content_index: 0,
+            part: { type: 'output_text', text: '', annotations: [] },
+          });
+          preambleEmitted = true;
+        }
+
+      } else if (type === 'content_block_delta') {
+        if (evt.delta?.type === 'text_delta' && typeof evt.delta.text === 'string') {
+          const chunk = evt.delta.text;
+          fullText += chunk;
+
+          writeEvent('response.output_text.delta', {
+            type:          'response.output_text.delta',
+            item_id:       msgId,
+            output_index:  0,
+            content_index: 0,
+            delta:         chunk,
+          });
+        }
+
+      } else if (type === 'message_delta') {
+        // Collect output token count
+        outputTokens = evt.usage?.output_tokens || outputTokens;
+
+        // Emit done events
+        writeEvent('response.output_text.done', {
+          type:          'response.output_text.done',
+          item_id:       msgId,
+          output_index:  0,
+          content_index: 0,
+          text:          fullText,
+        });
+
+        writeEvent('response.content_part.done', {
+          type:          'response.content_part.done',
+          item_id:       msgId,
+          output_index:  0,
+          content_index: 0,
+          part: {
+            type:        'output_text',
+            text:        fullText,
+            annotations: [],
+          },
+        });
+
+        writeEvent('response.output_item.done', {
+          type:         'response.output_item.done',
+          output_index: 0,
+          item: {
+            type:    'message',
+            id:      msgId,
+            status:  'completed',
+            role:    'assistant',
+            content: [{ type: 'output_text', text: fullText, annotations: [] }],
+          },
+        });
+
+      } else if (type === 'message_stop') {
+        // Emit final response.completed
+        writeEvent('response.completed', {
+          type: 'response.completed',
+          response: {
+            id:     respId,
+            object: 'realtime.response',
+            model,
+            status: 'completed',
+            output: [{
+              type:    'message',
+              id:      msgId,
+              status:  'completed',
+              role:    'assistant',
+              content: [{ type: 'output_text', text: fullText, annotations: [] }],
+            }],
+            usage: {
+              input_tokens:  inputTokens,
+              output_tokens: outputTokens,
+              total_tokens:  inputTokens + outputTokens,
+            },
+          },
+        });
+      }
+    }
+
+    if (reader) {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop(); // keep incomplete last line
+
+        for (const line of lines) {
+          await processLine(line.trimEnd());
+        }
+      }
+      // Process any remaining buffer
+      if (buffer.trim()) await processLine(buffer.trimEnd());
+    } else {
+      for await (const chunk of upstream.body) {
+        buffer += typeof chunk === 'string' ? chunk : chunk.toString();
+        const lines = buffer.split('\n');
+        buffer = lines.pop();
+        for (const line of lines) {
+          await processLine(line.trimEnd());
+        }
+      }
+      if (buffer.trim()) await processLine(buffer.trimEnd());
+    }
+
+    tracker?.markComplete(1);
+
+    logger.info({
+      event:     'responses_stream_complete',
+      requestId,
+      model,
+      inputTokens,
+      outputTokens,
+    });
+
+  } catch (err) {
+    const isAbort = err.name === 'AbortError';
+    logger.error({
+      event:  'responses_stream_error',
+      requestId,
+      model,
+      cause:  isAbort ? 'TIMEOUT' : err.message,
+    });
+
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify({ type: 'error', error: { type: 'upstream_error', message: err.message } })}\n\n`);
+    }
+  } finally {
+    clearInterval(heartbeat);
+    clearTimeout(totalTimeout);
+    if (!res.writableEnded) res.end();
+  }
 }
 
 // ─── Helper: passthrough a raw request to ampcode.com ────────────────────────
@@ -194,17 +542,18 @@ async function passthroughToAmp(req, res) {
  * Covers: optimizeRequest → getTimeout → RequestTracker → logger.info → backend routing.
  *
  * @param {object} opts
- * @param {object} opts.res          - Express response object
- * @param {object} opts.req          - Express request object
- * @param {object} opts.detected     - Result of detectRole()
- * @param {string[]} opts.chain      - Fallback model chain from resolveModel()
- * @param {string} opts.primaryModel - Primary model from resolveModel()
- * @param {string} opts.model        - First healthy model (getFirstHealthy || primaryModel)
- * @param {object} opts.anthropicBody - Already-prepared Anthropic-format request body
- * @param {string} opts.modelStr     - Original body.model string for logging
- * @param {string} opts.logEvent     - Logger event name string
+ * @param {object} opts.res              - Express response object
+ * @param {object} opts.req              - Express request object
+ * @param {object} opts.detected         - Result of detectRole()
+ * @param {string[]} opts.chain          - Fallback model chain from resolveModel()
+ * @param {string} opts.primaryModel     - Primary model from resolveModel()
+ * @param {string} opts.model            - First healthy model (getFirstHealthy || primaryModel)
+ * @param {object} opts.anthropicBody    - Already-prepared Anthropic-format request body
+ * @param {string} opts.modelStr         - Original body.model string for logging
+ * @param {string} opts.logEvent         - Logger event name string
+ * @param {boolean} [opts.isResponsesRequest=false] - When true, translate response back to OpenAI Responses API format
  */
-async function runAIRoutingPipeline({ res, req, detected, chain, primaryModel, model, anthropicBody, modelStr, logEvent }) {
+async function runAIRoutingPipeline({ res, req, detected, chain, primaryModel, model, anthropicBody, modelStr, logEvent, isResponsesRequest = false }) {
   const stream = anthropicBody.stream !== false;
 
   // 4. Optimise request (prompt cache, thinking budget, per-role max_tokens)
@@ -235,6 +584,7 @@ async function runAIRoutingPipeline({ res, req, detected, chain, primaryModel, m
     resolvedModel: model,
     chain,
     timeoutMs,
+    isResponsesRequest,
   });
 
   // 7. Route to the correct backend
@@ -258,34 +608,73 @@ async function runAIRoutingPipeline({ res, req, detected, chain, primaryModel, m
     }
     tracker.provider = provider.name;
 
-    if (stream) {
-      await streamWithResilience({
-        res,
-        provider:  provider.name,
-        path:      '/v1/messages',
-        model,
-        chain,
-        body:      optimizedBody,
-        headers:   req.headers,
-        role:      detected.role,
-        timeoutMs,
-        tracker,
-      });
-    } else {
-      const response = await proxyNonStreaming({
-        provider:  provider.name,
-        path:      '/v1/messages',
-        model,
-        body:      optimizedBody,
-        headers:   req.headers,
-        timeoutMs,
-        tracker,
-      });
-      res.status(response.status);
-      if (response.headers['content-type']) {
-        res.set('Content-Type', response.headers['content-type']);
+    if (isResponsesRequest) {
+      // ── /responses path: translate Anthropic ↔ OpenAI Responses API format
+      if (stream) {
+        await streamAnthropicAsResponses({ res, model, optimizedBody, provider, timeoutMs, tracker });
+      } else {
+        // Non-streaming: fetch, parse Anthropic JSON, translate to Responses API format
+        const response = await proxyNonStreaming({
+          provider:  provider.name,
+          path:      '/v1/messages',
+          model,
+          body:      optimizedBody,
+          headers:   req.headers,
+          timeoutMs,
+          tracker,
+        });
+
+        if (response.status !== 200) {
+          res.status(response.status);
+          if (response.headers['content-type']) {
+            res.set('Content-Type', response.headers['content-type']);
+          }
+          res.send(response.body);
+          return;
+        }
+
+        let anthropicJson;
+        try {
+          anthropicJson = JSON.parse(response.body);
+        } catch (e) {
+          logger.error({ event: 'responses_parse_error', error: e.message, body: response.body.substring(0, 200) });
+          return res.status(502).json({ type: 'error', error: { type: 'upstream_error', message: 'Failed to parse upstream response' } });
+        }
+
+        const translatedResponse = translateAnthropicToResponses(anthropicJson, model);
+        res.status(200).json(translatedResponse);
       }
-      res.send(response.body);
+    } else {
+      // ── Standard /messages path: pass through Anthropic format as-is
+      if (stream) {
+        await streamWithResilience({
+          res,
+          provider:  provider.name,
+          path:      '/v1/messages',
+          model,
+          chain,
+          body:      optimizedBody,
+          headers:   req.headers,
+          role:      detected.role,
+          timeoutMs,
+          tracker,
+        });
+      } else {
+        const response = await proxyNonStreaming({
+          provider:  provider.name,
+          path:      '/v1/messages',
+          model,
+          body:      optimizedBody,
+          headers:   req.headers,
+          timeoutMs,
+          tracker,
+        });
+        res.status(response.status);
+        if (response.headers['content-type']) {
+          res.set('Content-Type', response.headers['content-type']);
+        }
+        res.send(response.body);
+      }
     }
   }
 }
@@ -314,8 +703,20 @@ router.post('/api/provider/:provider/v1/messages', async (req, res) => {
     const body     = req.body;
     const modelStr = body?.model || '';
     const detected = detectRole(modelStr);
-    const { primaryModel, chain } = resolveModel(detected);
-    const model = getFirstHealthy(chain) || primaryModel;
+
+    let primaryModel, chain, model;
+
+    if (!detected.role && !modelStr.includes('/')) {
+      // Bare model name with no role/ prefix — pass through as-is to Ramclouds,
+      // no remapping. This handles sub-agent calls like claude-haiku-4-5-20251001.
+      primaryModel = modelStr;
+      chain        = [modelStr];
+      model        = modelStr;
+    } else {
+      ({ primaryModel, chain } = resolveModel(detected));
+      model = getFirstHealthy(chain) || primaryModel;
+    }
+
     await runAIRoutingPipeline({
       res, req, detected, chain, primaryModel, model,
       anthropicBody: { ...body, model: undefined },
@@ -329,15 +730,27 @@ router.post('/api/provider/:provider/v1/messages', async (req, res) => {
 });
 
 // ─── Intercept: POST /api/provider/:provider/v1/responses ────────────────────
-// OpenAI Responses API format → translate to Anthropic Messages, then reuse pipeline.
+// OpenAI Responses API format → translate to Anthropic Messages, send to Ramclouds,
+// translate Anthropic response back to OpenAI Responses API format.
 
 router.post('/api/provider/:provider/v1/responses', async (req, res) => {
   try {
     const body     = req.body;
     const modelStr = body?.model || '';
     const detected = detectRole(modelStr);
-    const { primaryModel, chain } = resolveModel(detected);
-    const model = getFirstHealthy(chain) || primaryModel;
+
+    let primaryModel, chain, model;
+
+    if (!detected.role && !modelStr.includes('/')) {
+      // Bare model name — pass through as-is (e.g. "gpt-5.4" from oracle)
+      primaryModel = modelStr;
+      chain        = [modelStr];
+      model        = modelStr;
+    } else {
+      ({ primaryModel, chain } = resolveModel(detected));
+      model = getFirstHealthy(chain) || primaryModel;
+    }
+
     const anthropicBody = translateResponsesToAnthropic(body, model);
     if (!anthropicBody) {
       return res.status(400).json({ type: 'error', error: { type: 'invalid_request_error', message: '`input` must be a non-empty string or array with at least one valid message' } });
@@ -347,6 +760,7 @@ router.post('/api/provider/:provider/v1/responses', async (req, res) => {
       anthropicBody,
       modelStr,
       logEvent: 'amp_provider_responses_intercept',
+      isResponsesRequest: true,
     });
   } catch (err) {
     logger.error({ event: 'amp_provider_responses_error', error: err.message, stack: err.stack });
