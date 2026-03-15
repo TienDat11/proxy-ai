@@ -27,11 +27,15 @@ test('detectRole: smart/claude-opus-4-6 → role=smart', () => {
 test('detectRole: librarian/claude-sonnet-4-6 → role=librarian', () => {
   const r = detectRole('librarian/claude-sonnet-4-6');
   assert.equal(r.role, 'librarian');
+  assert.equal(r.model, 'claude-sonnet-4-6');
+  assert.equal(r.key,   'librarian/claude-sonnet-4-6');
 });
 
 test('detectRole: rush/claude-haiku-4-5 → role=rush', () => {
   const r = detectRole('rush/claude-haiku-4-5');
   assert.equal(r.role, 'rush');
+  assert.equal(r.model, 'claude-haiku-4-5');
+  assert.equal(r.key,   'rush/claude-haiku-4-5');
 });
 
 test('detectRole: plain model with no role prefix → role=null', () => {
@@ -42,17 +46,25 @@ test('detectRole: plain model with no role prefix → role=null', () => {
 
 test('detectRole: null input → safe defaults, no crash', () => {
   const r = detectRole(null);
-  assert.equal(r.role, null);
-  assert.equal(typeof r.model, 'string');
+  assert.equal(r.role,  null);
+  assert.equal(r.model, '');
+  assert.equal(r.key,   null);
+});
+
+test('detectRole: unknown role prefix with slash → role=null, full string as model', () => {
+  const r = detectRole('bogus/gpt-5.4');
+  assert.equal(r.role,  null);
+  assert.equal(r.model, 'bogus/gpt-5.4');
+  assert.equal(r.key,   null);
 });
 
 // ── resolveModel (existing module) ───────────────────────────────────────────
 
-test('resolveModel: oracle/gpt-5.4 returns non-empty chain', () => {
+test('resolveModel: oracle/gpt-5.4 returns correct chain from amp-modes.json', () => {
   const r = resolveModel({ role: 'oracle', model: 'gpt-5.4', key: 'oracle/gpt-5.4' });
-  assert.ok(Array.isArray(r.chain),  'chain must be an array');
-  assert.ok(r.chain.length > 0,      'chain must not be empty');
-  assert.equal(r.primaryModel, r.chain[0]);
+  assert.deepEqual(r.chain, ['gpt-5.4', 'gpt-5.2', 'gpt-5.3-codex']);
+  assert.equal(r.primaryModel, 'gpt-5.4');
+  assert.equal(r.fallbacks.length, 2);
 });
 
 test('resolveModel: unknown key falls back to [model]', () => {
@@ -170,4 +182,35 @@ test('translateResponsesToAnthropic: stream defaults to true', () => {
 test('translateResponsesToAnthropic: empty input array → empty messages', () => {
   const result = translateResponsesToAnthropic({ input: [] }, 'gpt-5.4');
   assert.deepEqual(result.messages, []);
+});
+
+test('translateResponsesToAnthropic: max_tokens used when max_output_tokens absent', () => {
+  const result = translateResponsesToAnthropic({ input: 'q', max_tokens: 1024 }, 'gpt-5.4');
+  assert.equal(result.max_tokens, 1024);
+});
+
+test('translateResponsesToAnthropic: max_output_tokens takes priority over max_tokens', () => {
+  const result = translateResponsesToAnthropic(
+    { input: 'q', max_output_tokens: 512, max_tokens: 999 }, 'gpt-5.4'
+  );
+  assert.equal(result.max_tokens, 512);
+});
+
+test('translateResponsesToAnthropic: tools and temperature are passed through', () => {
+  const tools = [{ name: 'search' }];
+  const result = translateResponsesToAnthropic({ input: 'q', tools, temperature: 0.7 }, 'gpt-5.4');
+  assert.deepEqual(result.tools, tools);
+  assert.equal(result.temperature, 0.7);
+});
+
+test('translateResponsesToAnthropic: array items missing role or content are skipped', () => {
+  const result = translateResponsesToAnthropic({
+    input: [
+      { role: 'user' },
+      { content: 'hi' },
+      { role: 'user', content: 'valid' },
+    ],
+  }, 'gpt-5.4');
+  assert.equal(result.messages.length, 1);
+  assert.equal(result.messages[0].content, 'valid');
 });
