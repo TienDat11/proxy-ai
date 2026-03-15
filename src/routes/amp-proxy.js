@@ -312,6 +312,8 @@ router.post('/api/provider/:provider/v1/responses', async (req, res) => {
       role:          detected.role,
       incomingModel: modelStr,
       resolvedModel: model,
+      chain,
+      timeoutMs,
     });
 
     if (isGeminiModel(model)) {
