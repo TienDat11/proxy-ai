@@ -437,126 +437,191 @@ async function streamAnthropicAsResponses({ res, model, optimizedBody, provider,
   }
 }
 
+// ─── Web Search backends: Exa → Tavily → empty fallback ──────────────────────
+
+/**
+ * Search với Exa AI (neural search, tốt cho technical queries).
+ * Docs: https://docs.exa.ai/reference/search
+ * Free tier: 1000 queries/month
+ * @param {string} query
+ * @returns {Promise<Array<{title,url,snippet,content}>>}
+ */
+async function searchWithExa(query) {
+  const apiKey = process.env.EXA_API_KEY;
+  if (!apiKey) throw new Error('EXA_API_KEY not set');
+
+  const res = await fetch('https://api.exa.ai/search', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+    },
+    body: JSON.stringify({
+      query,
+      numResults:    5,
+      useAutoprompt: true,
+      type:          'neural',
+      contents: {
+        text: { maxCharacters: 800 },
+      },
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Exa ${res.status}: ${txt.substring(0, 200)}`);
+  }
+
+  const data = await res.json();
+  return (data.results || []).map(r => ({
+    title:   r.title   || '',
+    url:     r.url     || '',
+    snippet: r.text    ? r.text.substring(0, 400) : (r.summary || ''),
+    content: r.text    || r.summary || '',
+  }));
+}
+
+/**
+ * Search với Tavily AI (AI-optimized, backup cho Exa).
+ * Docs: https://docs.tavily.com/docs/tavily-api/rest_api
+ * Free tier: 1000 queries/month, không cần thẻ
+ * @param {string} query
+ * @returns {Promise<Array<{title,url,snippet,content}>>}
+ */
+async function searchWithTavily(query) {
+  const apiKey = process.env.TAVILY_API_KEY;
+  if (!apiKey) throw new Error('TAVILY_API_KEY not set');
+
+  const res = await fetch('https://api.tavily.com/search', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      api_key:             apiKey,
+      query,
+      search_depth:        'basic',
+      max_results:         5,
+      include_answer:      false,
+      include_raw_content: false,
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Tavily ${res.status}: ${txt.substring(0, 200)}`);
+  }
+
+  const data = await res.json();
+  return (data.results || []).map(r => ({
+    title:   r.title   || '',
+    url:     r.url     || '',
+    snippet: r.content ? r.content.substring(0, 400) : '',
+    content: r.content || '',
+  }));
+}
+
+/**
+ * Thực hiện web search với fallback chain: Exa → Tavily → [].
+ * Không bao giờ throw — luôn trả array (có thể rỗng).
+ * @param {string} query
+ * @returns {Promise<Array>}
+ */
+async function doWebSearch(query) {
+  if (process.env.EXA_API_KEY) {
+    try {
+      const results = await searchWithExa(query);
+      logger.info({ event: 'websearch2_success', via: 'exa', count: results.length });
+      return results;
+    } catch (err) {
+      logger.warn({ event: 'websearch2_exa_fail', error: err.message });
+    }
+  }
+
+  if (process.env.TAVILY_API_KEY) {
+    try {
+      const results = await searchWithTavily(query);
+      logger.info({ event: 'websearch2_success', via: 'tavily', count: results.length });
+      return results;
+    } catch (err) {
+      logger.warn({ event: 'websearch2_tavily_fail', error: err.message });
+    }
+  }
+
+  // Cả 2 fail hoặc không có key → empty (AMP hiểu "no results", không crash)
+  logger.warn({ event: 'websearch2_no_backend', query: query.substring(0, 80) });
+  return [];
+}
+
 // ─── webSearch2 intercept ─────────────────────────────────────────────────────
 
 /**
- * Handle AMP's built-in webSearch2 internally to avoid consuming AMP free-tier credits.
- *
- * AMP calls POST /api/internal?webSearch2 with body { query, threadId, requestId }.
- * ampcode.com normally handles this — but that drains the account's search credits.
- *
- * Strategy (controlled by WEB_SEARCH_MODE env var):
- *   "gpt54"  (default) — call Ramclouds /v1/responses with web_search tool
- *   "empty"            — return empty results immediately (safe fallback)
- *
- * Response format AMP expects:
- *   { results: [{ title, url, snippet, content }], query }
+ * Handle AMP's built-in webSearch2 — dùng Exa/Tavily thay vì AMP free-tier credits.
+ * AMP calls: POST /api/internal?webSearch2  body: { query, threadId, requestId }
+ * Response format AMP expects: { results: [{ title, url, snippet, content }], query }
  */
 async function handleWebSearch2(req, res) {
-  const query = req.body?.query || req.body?.q || '';
+  const query = req.body?.query || req.body?.q || req.body?.searchQuery || '';
 
   logger.info({
-    event: 'websearch2_intercept',
-    query: query.substring(0, 100),
+    event:  'websearch2_intercept',
+    query:  query.substring(0, 100),
+    source: 'webSearch2',
   });
 
   if (!query) {
     return res.json({ results: [], query: '' });
   }
 
-  const mode = (process.env.WEB_SEARCH_MODE || 'gpt54').toLowerCase();
-
-  if (mode === 'gpt54') {
-    return handleWebSearch2ViaGpt54(req, res, query);
-  }
-
-  // Fallback: empty results (AMP shows "no results" instead of crashing)
-  return res.json({ results: [], query });
+  const results = await doWebSearch(query);
+  return res.json({ results, query });
 }
 
-async function handleWebSearch2ViaGpt54(req, res, query) {
-  const provider = config.getPrimaryProvider();
-  if (!provider) {
-    logger.warn({ event: 'websearch2_no_provider' });
-    return res.json({ results: [], query });
+// ─── extractWebPageContent intercept ─────────────────────────────────────────
+
+/**
+ * Handle AMP's built-in extractWebPageContent — fetch trực tiếp thay vì qua ampcode.com.
+ * AMP calls: POST /api/internal?extractWebPageContent  body: { url, pageUrl }
+ * Response format AMP expects: { content: "...", url: "..." }
+ */
+async function handleExtractWebPage(req, res) {
+  const url = req.body?.url || req.body?.pageUrl || '';
+
+  logger.info({
+    event: 'extractWebPage_intercept',
+    url:   url.substring(0, 100),
+  });
+
+  if (!url) {
+    return res.json({ content: '', url: '' });
   }
 
   try {
-    const responsesBody = {
-      model: 'gpt-5.4',
-      input: `Search the web for: ${query}. Return a list of relevant results with title, URL, and brief summary.`,
-      tools: [{ type: 'web_search' }],
-      stream: false,
-      max_output_tokens: 2048,
-    };
-
-    const upstream = await fetch(`${provider.baseUrl}/v1/responses`, {
-      method: 'POST',
+    const pageRes = await fetch(url, {
       headers: {
-        'Content-Type':   'application/json',
-        'Authorization':  `Bearer ${provider.apiKey}`,
-        'x-api-key':      provider.apiKey,
-        'anthropic-version': '2023-06-01',
+        'User-Agent': 'Mozilla/5.0 (compatible; amp-turbo-proxy/1.0)',
+        'Accept':     'text/html,application/xhtml+xml,text/plain',
       },
-      body: JSON.stringify(responsesBody),
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(10_000),
     });
 
-    if (!upstream.ok) {
-      const errText = await upstream.text().catch(() => '');
-      logger.warn({
-        event:  'websearch2_gpt54_error',
-        status: upstream.status,
-        error:  errText.substring(0, 200),
-      });
-      return res.json({ results: [], query });
-    }
+    const html = await pageRes.text();
 
-    const data = await upstream.json();
+    // Strip HTML tags để lấy plain text
+    const content = html
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<style[\s\S]*?<\/style>/gi, '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .substring(0, 8000);
 
-    // Extract structured web_search_call results if available
-    const searchResults = (data.output || [])
-      .filter(item => item.type === 'web_search_call')
-      .flatMap(item => item.results || [])
-      .map(r => ({
-        title:   r.title   || '',
-        url:     r.url     || '',
-        snippet: r.snippet || r.body || '',
-        content: r.body    || r.snippet || '',
-      }));
-
-    if (searchResults.length > 0) {
-      logger.info({ event: 'websearch2_success', resultCount: searchResults.length, via: 'gpt54_structured' });
-      return res.json({ results: searchResults, query });
-    }
-
-    // Fall back to plain text content wrapped as a single result
-    const textContent = (data.output || [])
-      .filter(item => item.type === 'message')
-      .flatMap(item => item.content || [])
-      .filter(c => c.type === 'output_text')
-      .map(c => c.text)
-      .join('\n');
-
-    if (textContent) {
-      logger.info({ event: 'websearch2_success', via: 'gpt54_text' });
-      return res.json({
-        results: [{
-          title:   `Search results for: ${query}`,
-          url:     '',
-          snippet: textContent.substring(0, 500),
-          content: textContent,
-        }],
-        query,
-      });
-    }
-
-    return res.json({ results: [], query });
+    logger.info({ event: 'extractWebPage_success', url: url.substring(0, 80) });
+    return res.json({ content, url });
 
   } catch (err) {
-    logger.error({ event: 'websearch2_error', error: err.message });
-    // Never crash AMP — return empty results so it can continue
-    return res.json({ results: [], query });
+    logger.warn({ event: 'extractWebPage_fail', url: url.substring(0, 80), error: err.message });
+    return res.json({ content: '', url });
   }
 }
 
@@ -823,6 +888,11 @@ router.all('/api/*', (req, res, next) => {
   // webSearch2 — intercept before passthrough to avoid draining AMP free-tier credits
   if (p === '/api/internal' && req.query.webSearch2 !== undefined) {
     return handleWebSearch2(req, res);
+  }
+
+  // extractWebPageContent — fetch page directly instead of via ampcode.com
+  if (p === '/api/internal' && req.query.extractWebPageContent !== undefined) {
+    return handleExtractWebPage(req, res);
   }
 
   // Everything else → passthrough to ampcode.com
