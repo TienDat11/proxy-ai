@@ -116,12 +116,29 @@ function googleBodyToAnthropic(googleBody) {
       }
       if (p.inlineData) {
         partsHistogram.inlineData++;
-        droppedUnsupportedParts.push('inlineData');
+        // inlineData contains base64-encoded media (images, audio, video)
+        // Anthropic supports images via { type: "image", source: { ... } }
+        // For now, we need to translate or reject
+        const mimeType = p.inlineData.mimeType || '';
+        if (mimeType.startsWith('image/')) {
+          // Translate image to Anthropic format
+          return {
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: mimeType,
+              data: p.inlineData.data,
+            },
+          };
+        }
+        // Non-image inlineData not supported
+        droppedUnsupportedParts.push(`inlineData:${mimeType}`);
         return null;
       }
       if (p.fileData) {
         partsHistogram.fileData++;
-        droppedUnsupportedParts.push('fileData');
+        // fileData references files by URI - not directly translatable
+        droppedUnsupportedParts.push(`fileData:${p.fileData.mimeType || 'unknown'}`);
         return null;
       }
       partsHistogram.unknown++;
@@ -975,6 +992,48 @@ async function handleGoogleGenerate(req, res, googleModel, isStreaming, googleOp
     streaming: isStreaming,
     ...googleDiagnostics,
   });
+
+  // Capability check: painter role with image-generation models
+  // Google image-generation models may not be fully supported through Anthropic API
+  if (detected.role === 'painter' && googleModel.includes('image')) {
+    logger.warn({
+      event: 'unsupported_capability',
+      role: detected.role,
+      model: googleModel,
+      capability: 'image_generation',
+      message: 'Image generation through Anthropic API not fully supported',
+    });
+    // Return explicit error instead of silent degradation
+    return res.status(400).json({
+      error: {
+        code: 400,
+        message: 'Image generation capability not supported through this proxy path',
+        status: 'UNSUPPORTED_CAPABILITY',
+        capability: 'image_generation',
+        suggestion: 'Use native Google API endpoint for image generation',
+      },
+    });
+  }
+
+  // Capability check: dropped unsupported multimodal parts
+  if (googleDiagnostics.droppedUnsupportedParts.length > 0 && (detected.role === 'lookat' || detected.role === 'search')) {
+    logger.warn({
+      event: 'multimodal_parts_dropped',
+      role: detected.role,
+      droppedParts: googleDiagnostics.droppedUnsupportedParts,
+    });
+    // For lookat with unsupported multimodal, return explicit error
+    if (detected.role === 'lookat' && googleDiagnostics.droppedUnsupportedParts.some(p => !p.includes('image/'))) {
+      return res.status(400).json({
+        error: {
+          code: 400,
+          message: `Unsupported multimodal content types: ${googleDiagnostics.droppedUnsupportedParts.join(', ')}`,
+          status: 'UNSUPPORTED_CAPABILITY',
+          capability: 'multimodal',
+        },
+      });
+    }
+  }
 
   const tracker = new RequestTracker({
     role:           detected.role || 'unknown',
