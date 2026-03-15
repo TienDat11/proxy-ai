@@ -34,10 +34,7 @@ const router = express.Router();
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 /** Base URL for AMP management API (all non-provider passthrough). */
-function ampBaseUrl() {
-  return (process.env.AMP_BASE_URL || config.ampBaseUrl || 'https://ampcode.com')
-    .replace(/\/$/, '');
-}
+const AMP_BASE_URL = (process.env.AMP_BASE_URL || config.ampBaseUrl || 'https://ampcode.com').replace(/\/$/, '');
 
 /** Passthrough timeout — 60 s cap so a slow ampcode.com doesn't hang the server. */
 const PASSTHROUGH_TIMEOUT_MS = 60_000;
@@ -47,12 +44,57 @@ const PASSTHROUGH_TIMEOUT_MS = 60_000;
 const PROVIDER_MESSAGES_RE  = /^\/api\/provider\/[^/]+\/v1\/messages$/;
 const PROVIDER_RESPONSES_RE = /^\/api\/provider\/[^/]+\/v1\/responses$/;
 
+// ─── Format translation: OpenAI Responses API → Anthropic Messages API ────────
+
+/**
+ * Translate an OpenAI Responses API body to Anthropic Messages API format.
+ * Responses API uses `input` (string or array) + `instructions`.
+ * Messages API uses `messages` array + `system`.
+ *
+ * Returns `null` when `input` yields no messages (empty/invalid), so the caller
+ * can return a 400 before hitting the upstream API.
+ *
+ * @param {object} body  - OpenAI Responses API request body
+ * @param {string} model - Resolved model name (already set by caller)
+ * @returns {object|null} Anthropic Messages API request body, or null if input is empty/invalid
+ */
+function translateResponsesToAnthropic(body, model) {
+  const messages = [];
+
+  if (typeof body.input === 'string') {
+    messages.push({ role: 'user', content: body.input });
+  } else if (Array.isArray(body.input)) {
+    for (const item of body.input) {
+      if (item.role && item.content) {
+        messages.push({
+          role:    item.role === 'assistant' ? 'assistant' : 'user',
+          content: item.content,
+        });
+      }
+    }
+  }
+
+  if (messages.length === 0) {
+    return null;
+  }
+
+  return {
+    model,
+    messages,
+    system:      body.instructions || undefined,
+    max_tokens:  body.max_output_tokens || body.max_tokens || 8192,
+    stream:      body.stream !== false,
+    temperature: body.temperature,
+    tools:       body.tools,
+  };
+}
+
 // ─── Helper: passthrough a raw request to ampcode.com ────────────────────────
 
 async function passthroughToAmp(req, res) {
   // Rebuild query string if present
   const qs = req.url.includes('?') ? req.url.substring(req.url.indexOf('?')) : '';
-  const targetUrl = `${ampBaseUrl()}${req.path}${qs}`;
+  const targetUrl = `${AMP_BASE_URL}${req.path}${qs}`;
 
   logger.info({
     event: 'amp_passthrough',
@@ -145,6 +187,109 @@ async function passthroughToAmp(req, res) {
   }
 }
 
+// ─── Shared AI routing pipeline (steps 4–7) ───────────────────────────────────
+
+/**
+ * Run the shared AI routing pipeline used by both /messages and /responses handlers.
+ * Covers: optimizeRequest → getTimeout → RequestTracker → logger.info → backend routing.
+ *
+ * @param {object} opts
+ * @param {object} opts.res          - Express response object
+ * @param {object} opts.req          - Express request object
+ * @param {object} opts.detected     - Result of detectRole()
+ * @param {string[]} opts.chain      - Fallback model chain from resolveModel()
+ * @param {string} opts.primaryModel - Primary model from resolveModel()
+ * @param {string} opts.model        - First healthy model (getFirstHealthy || primaryModel)
+ * @param {object} opts.anthropicBody - Already-prepared Anthropic-format request body
+ * @param {string} opts.modelStr     - Original body.model string for logging
+ * @param {string} opts.logEvent     - Logger event name string
+ */
+async function runAIRoutingPipeline({ res, req, detected, chain, primaryModel, model, anthropicBody, modelStr, logEvent }) {
+  const stream = anthropicBody.stream !== false;
+
+  // 4. Optimise request (prompt cache, thinking budget, per-role max_tokens)
+  const optimizedBody = optimizeRequest({
+    body:  anthropicBody,
+    role:  detected.role,
+    model,
+  });
+
+  // 5. Role timeout
+  const timeoutMs = config.getTimeout(detected.role);
+
+  // 6. Request tracker
+  const tracker = new RequestTracker({
+    role:           detected.role || 'unknown',
+    modelRequested: modelStr,
+    modelUsed:      model,
+    provider:       isGeminiModel(model) ? 'gemini-cli' : 'ramclouds',
+    streaming:      stream,
+  });
+
+  logger.info({
+    event:         logEvent,
+    requestId:     tracker.requestId,
+    ampProvider:   req.params.provider, // informational only — we don't route by this
+    role:          detected.role,
+    incomingModel: modelStr,
+    resolvedModel: model,
+    chain,
+    timeoutMs,
+  });
+
+  // 7. Route to the correct backend
+  if (isGeminiModel(model)) {
+    // ── Gemini CLI OAuth path
+    if (stream) {
+      await geminiStream({ res, model, body: optimizedBody, timeoutMs, tracker });
+    } else {
+      const response = await geminiRequest({ model, body: optimizedBody, timeoutMs });
+      tracker.markComplete(1);
+      res.json(response);
+    }
+  } else {
+    // ── Ramclouds path — uses Ramclouds API key, NOT the AMP token
+    const provider = config.getPrimaryProvider();
+    if (!provider) {
+      return res.status(503).json({
+        type:  'error',
+        error: { type: 'configuration_error', message: 'No provider configured' },
+      });
+    }
+    tracker.provider = provider.name;
+
+    if (stream) {
+      await streamWithResilience({
+        res,
+        provider:  provider.name,
+        path:      '/v1/messages',
+        model,
+        chain,
+        body:      optimizedBody,
+        headers:   req.headers,
+        role:      detected.role,
+        timeoutMs,
+        tracker,
+      });
+    } else {
+      const response = await proxyNonStreaming({
+        provider:  provider.name,
+        path:      '/v1/messages',
+        model,
+        body:      optimizedBody,
+        headers:   req.headers,
+        timeoutMs,
+        tracker,
+      });
+      res.status(response.status);
+      if (response.headers['content-type']) {
+        res.set('Content-Type', response.headers['content-type']);
+      }
+      res.send(response.body);
+    }
+  }
+}
+
 // ─── Middleware: route /api/* — passthrough vs. intercept ─────────────────────
 // NOTE: router.all is registered first, but calls next() for AI provider routes.
 // Express continues scanning the same router stack and finds the specific
@@ -168,110 +313,18 @@ router.post('/api/provider/:provider/v1/messages', async (req, res) => {
   try {
     const body     = req.body;
     const modelStr = body?.model || '';
-    const stream   = body?.stream !== false; // default true
-
-    // 1. Detect role from body.model (e.g. "smart/claude-opus-4-6")
     const detected = detectRole(modelStr);
-
-    // 2. Resolve fallback chain from amp-modes.json
     const { primaryModel, chain } = resolveModel(detected);
-
-    // 3. First healthy model in chain
     const model = getFirstHealthy(chain) || primaryModel;
-
-    // 4. Optimise request (prompt cache, thinking budget, per-role max_tokens)
-    const optimizedBody = optimizeRequest({
-      body:  { ...body, model: undefined }, // strip model — set explicitly downstream
-      role:  detected.role,
-      model,
+    await runAIRoutingPipeline({
+      res, req, detected, chain, primaryModel, model,
+      anthropicBody: { ...body, model: undefined },
+      modelStr,
+      logEvent: 'amp_provider_intercept',
     });
-
-    // 5. Role timeout
-    const timeoutMs = config.getTimeout(detected.role);
-
-    // 6. Request tracker
-    const tracker = new RequestTracker({
-      role:           detected.role || 'unknown',
-      modelRequested: modelStr,
-      modelUsed:      model,
-      provider:       isGeminiModel(model) ? 'gemini-cli' : 'ramclouds',
-      streaming:      stream,
-    });
-
-    logger.info({
-      event:         'amp_provider_intercept',
-      requestId:     tracker.requestId,
-      ampProvider:   req.params.provider, // informational only — we don't route by this
-      role:          detected.role,
-      incomingModel: modelStr,
-      resolvedModel: model,
-      chain,
-      timeoutMs,
-    });
-
-    // 7. Route to the correct backend
-    if (isGeminiModel(model)) {
-      // ── Gemini CLI OAuth path
-      if (stream) {
-        await geminiStream({ res, model, body: optimizedBody, timeoutMs, tracker });
-      } else {
-        const response = await geminiRequest({ model, body: optimizedBody, timeoutMs });
-        tracker.markComplete(1);
-        res.json(response);
-      }
-    } else {
-      // ── Ramclouds path — uses Ramclouds API key, NOT the AMP token
-      const provider = config.getPrimaryProvider();
-      if (!provider) {
-        return res.status(503).json({
-          type:  'error',
-          error: { type: 'configuration_error', message: 'No provider configured' },
-        });
-      }
-      tracker.provider = provider.name;
-
-      if (stream) {
-        await streamWithResilience({
-          res,
-          provider:  provider.name,
-          path:      '/v1/messages',
-          model,
-          chain,
-          body:      optimizedBody,
-          headers:   req.headers,
-          role:      detected.role,
-          timeoutMs,
-          tracker,
-        });
-      } else {
-        const response = await proxyNonStreaming({
-          provider:  provider.name,
-          path:      '/v1/messages',
-          model,
-          body:      optimizedBody,
-          headers:   req.headers,
-          timeoutMs,
-          tracker,
-        });
-        res.status(response.status);
-        if (response.headers['content-type']) {
-          res.set('Content-Type', response.headers['content-type']);
-        }
-        res.send(response.body);
-      }
-    }
   } catch (err) {
-    logger.error({
-      event: 'amp_provider_messages_error',
-      error: err.message,
-      stack: err.stack,
-    });
-    if (!res.headersSent) {
-      res.status(500).json({
-        type:  'error',
-        error: { type: 'internal_error', message: err.message },
-      });
-    }
+    logger.error({ event: 'amp_provider_messages_error', error: err.message, stack: err.stack });
+    if (!res.headersSent) res.status(500).json({ type: 'error', error: { type: 'internal_error', message: err.message } });
   }
 });
 
@@ -282,139 +335,23 @@ router.post('/api/provider/:provider/v1/responses', async (req, res) => {
   try {
     const body     = req.body;
     const modelStr = body?.model || '';
-    const stream   = body?.stream !== false;
-
-    const detected                = detectRole(modelStr);
+    const detected = detectRole(modelStr);
     const { primaryModel, chain } = resolveModel(detected);
-    const model                   = getFirstHealthy(chain) || primaryModel;
-
-    // Translate Responses API format → Anthropic Messages format
+    const model = getFirstHealthy(chain) || primaryModel;
     const anthropicBody = translateResponsesToAnthropic(body, model);
-    const optimizedBody = optimizeRequest({
-      body:  anthropicBody,
-      role:  detected.role,
-      model,
-    });
-
-    const timeoutMs = config.getTimeout(detected.role);
-    const tracker   = new RequestTracker({
-      role:           detected.role || 'unknown',
-      modelRequested: modelStr,
-      modelUsed:      model,
-      provider:       isGeminiModel(model) ? 'gemini-cli' : 'ramclouds',
-      streaming:      stream,
-    });
-
-    logger.info({
-      event:         'amp_provider_responses_intercept',
-      requestId:     tracker.requestId,
-      ampProvider:   req.params.provider,
-      role:          detected.role,
-      incomingModel: modelStr,
-      resolvedModel: model,
-      chain,
-      timeoutMs,
-    });
-
-    if (isGeminiModel(model)) {
-      if (stream) {
-        await geminiStream({ res, model, body: optimizedBody, timeoutMs, tracker });
-      } else {
-        const response = await geminiRequest({ model, body: optimizedBody, timeoutMs });
-        tracker.markComplete(1);
-        res.json(response);
-      }
-    } else {
-      const provider = config.getPrimaryProvider();
-      if (!provider) {
-        return res.status(503).json({
-          type:  'error',
-          error: { type: 'configuration_error', message: 'No provider configured' },
-        });
-      }
-      tracker.provider = provider.name;
-
-      if (stream) {
-        await streamWithResilience({
-          res,
-          provider:  provider.name,
-          path:      '/v1/messages',
-          model,
-          chain,
-          body:      optimizedBody,
-          headers:   req.headers,
-          role:      detected.role,
-          timeoutMs,
-          tracker,
-        });
-      } else {
-        const response = await proxyNonStreaming({
-          provider:  provider.name,
-          path:      '/v1/messages',
-          model,
-          body:      optimizedBody,
-          headers:   req.headers,
-          timeoutMs,
-          tracker,
-        });
-        res.status(response.status);
-        if (response.headers['content-type']) {
-          res.set('Content-Type', response.headers['content-type']);
-        }
-        res.send(response.body);
-      }
+    if (!anthropicBody) {
+      return res.status(400).json({ type: 'error', error: { type: 'invalid_request_error', message: '`input` must be a non-empty string or array with at least one valid message' } });
     }
+    await runAIRoutingPipeline({
+      res, req, detected, chain, primaryModel, model,
+      anthropicBody,
+      modelStr,
+      logEvent: 'amp_provider_responses_intercept',
+    });
   } catch (err) {
-    logger.error({
-      event: 'amp_provider_responses_error',
-      error: err.message,
-      stack: err.stack,
-    });
-    if (!res.headersSent) {
-      res.status(500).json({
-        type:  'error',
-        error: { type: 'internal_error', message: err.message },
-      });
-    }
+    logger.error({ event: 'amp_provider_responses_error', error: err.message, stack: err.stack });
+    if (!res.headersSent) res.status(500).json({ type: 'error', error: { type: 'internal_error', message: err.message } });
   }
 });
-
-// ─── Format translation: OpenAI Responses API → Anthropic Messages API ────────
-
-/**
- * Translate an OpenAI Responses API body to Anthropic Messages API format.
- * Responses API uses `input` (string or array) + `instructions`.
- * Messages API uses `messages` array + `system`.
- *
- * @param {object} body  - OpenAI Responses API request body
- * @param {string} model - Resolved model name (already set by caller)
- * @returns {object} Anthropic Messages API request body
- */
-function translateResponsesToAnthropic(body, model) {
-  const messages = [];
-
-  if (typeof body.input === 'string') {
-    messages.push({ role: 'user', content: body.input });
-  } else if (Array.isArray(body.input)) {
-    for (const item of body.input) {
-      if (item.role && item.content) {
-        messages.push({
-          role:    item.role === 'assistant' ? 'assistant' : 'user',
-          content: item.content,
-        });
-      }
-    }
-  }
-
-  return {
-    model,
-    messages,
-    system:      body.instructions || undefined,
-    max_tokens:  body.max_output_tokens || body.max_tokens || 8192,
-    stream:      body.stream !== false,
-    temperature: body.temperature,
-    tools:       body.tools,
-  };
-}
 
 module.exports = router;
