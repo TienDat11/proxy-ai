@@ -437,6 +437,129 @@ async function streamAnthropicAsResponses({ res, model, optimizedBody, provider,
   }
 }
 
+// ─── webSearch2 intercept ─────────────────────────────────────────────────────
+
+/**
+ * Handle AMP's built-in webSearch2 internally to avoid consuming AMP free-tier credits.
+ *
+ * AMP calls POST /api/internal?webSearch2 with body { query, threadId, requestId }.
+ * ampcode.com normally handles this — but that drains the account's search credits.
+ *
+ * Strategy (controlled by WEB_SEARCH_MODE env var):
+ *   "gpt54"  (default) — call Ramclouds /v1/responses with web_search tool
+ *   "empty"            — return empty results immediately (safe fallback)
+ *
+ * Response format AMP expects:
+ *   { results: [{ title, url, snippet, content }], query }
+ */
+async function handleWebSearch2(req, res) {
+  const query = req.body?.query || req.body?.q || '';
+
+  logger.info({
+    event: 'websearch2_intercept',
+    query: query.substring(0, 100),
+  });
+
+  if (!query) {
+    return res.json({ results: [], query: '' });
+  }
+
+  const mode = (process.env.WEB_SEARCH_MODE || 'gpt54').toLowerCase();
+
+  if (mode === 'gpt54') {
+    return handleWebSearch2ViaGpt54(req, res, query);
+  }
+
+  // Fallback: empty results (AMP shows "no results" instead of crashing)
+  return res.json({ results: [], query });
+}
+
+async function handleWebSearch2ViaGpt54(req, res, query) {
+  const provider = config.getPrimaryProvider();
+  if (!provider) {
+    logger.warn({ event: 'websearch2_no_provider' });
+    return res.json({ results: [], query });
+  }
+
+  try {
+    const responsesBody = {
+      model: 'gpt-5.4',
+      input: `Search the web for: ${query}. Return a list of relevant results with title, URL, and brief summary.`,
+      tools: [{ type: 'web_search' }],
+      stream: false,
+      max_output_tokens: 2048,
+    };
+
+    const upstream = await fetch(`${provider.baseUrl}/v1/responses`, {
+      method: 'POST',
+      headers: {
+        'Content-Type':   'application/json',
+        'Authorization':  `Bearer ${provider.apiKey}`,
+        'x-api-key':      provider.apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify(responsesBody),
+      signal: AbortSignal.timeout(30_000),
+    });
+
+    if (!upstream.ok) {
+      const errText = await upstream.text().catch(() => '');
+      logger.warn({
+        event:  'websearch2_gpt54_error',
+        status: upstream.status,
+        error:  errText.substring(0, 200),
+      });
+      return res.json({ results: [], query });
+    }
+
+    const data = await upstream.json();
+
+    // Extract structured web_search_call results if available
+    const searchResults = (data.output || [])
+      .filter(item => item.type === 'web_search_call')
+      .flatMap(item => item.results || [])
+      .map(r => ({
+        title:   r.title   || '',
+        url:     r.url     || '',
+        snippet: r.snippet || r.body || '',
+        content: r.body    || r.snippet || '',
+      }));
+
+    if (searchResults.length > 0) {
+      logger.info({ event: 'websearch2_success', resultCount: searchResults.length, via: 'gpt54_structured' });
+      return res.json({ results: searchResults, query });
+    }
+
+    // Fall back to plain text content wrapped as a single result
+    const textContent = (data.output || [])
+      .filter(item => item.type === 'message')
+      .flatMap(item => item.content || [])
+      .filter(c => c.type === 'output_text')
+      .map(c => c.text)
+      .join('\n');
+
+    if (textContent) {
+      logger.info({ event: 'websearch2_success', via: 'gpt54_text' });
+      return res.json({
+        results: [{
+          title:   `Search results for: ${query}`,
+          url:     '',
+          snippet: textContent.substring(0, 500),
+          content: textContent,
+        }],
+        query,
+      });
+    }
+
+    return res.json({ results: [], query });
+
+  } catch (err) {
+    logger.error({ event: 'websearch2_error', error: err.message });
+    // Never crash AMP — return empty results so it can continue
+    return res.json({ results: [], query });
+  }
+}
+
 // ─── Helper: passthrough a raw request to ampcode.com ────────────────────────
 
 async function passthroughToAmp(req, res) {
@@ -690,6 +813,16 @@ router.all('/api/*', (req, res, next) => {
   // AI completion routes → fall through to dedicated handlers below
   if (PROVIDER_MESSAGES_RE.test(p) || PROVIDER_RESPONSES_RE.test(p)) {
     return next();
+  }
+
+  // Proxy's own dashboard API — let Express continue to dashboard router
+  if (p === '/api/dashboard') {
+    return next('router');
+  }
+
+  // webSearch2 — intercept before passthrough to avoid draining AMP free-tier credits
+  if (p === '/api/internal' && req.query.webSearch2 !== undefined) {
+    return handleWebSearch2(req, res);
   }
 
   // Everything else → passthrough to ampcode.com
