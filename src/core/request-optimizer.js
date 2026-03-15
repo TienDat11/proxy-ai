@@ -60,13 +60,15 @@ const ROLE_OPTIMIZATION = {
     trimContext: false,
   },
 
-  // Librarian mode: large context for codebase analysis (claude-opus-4.6 = 200k ctx)
+  // Librarian mode: large context for codebase analysis (claude-sonnet-4-6 = 200k ctx)
+  // NO thinking budget — librarian needs full context window for reading large codebases.
+  // Injecting thinking tokens eats into the 200K context window unnecessarily.
   librarian: {
-    maxTokens: 32768,
-    thinkingBudget: 8192,
+    maxTokens: 16384,
+    thinkingBudget: 0,          // Disabled — preserve context window for content
     enablePromptCache: true,
     enableToolCache: true,
-    trimContext: false,   // NEVER trim — librarian needs full context
+    trimContext: false,         // NEVER trim — librarian needs full context
   },
 
   // Search mode: concise results
@@ -148,6 +150,20 @@ function optimizeRequest({ body, role, model }) {
   const opts = ROLE_OPTIMIZATION[role] || DEFAULT_OPTIMIZATION;
   const optimized = { ...body };
 
+  // 0. GLM COMPAT — GLM models don't support tool_choice:required or thinking in thinking mode.
+  //    Strip these params upfront to avoid HTTP 400 errors.
+  if (model.startsWith('glm-') || model.includes('glm')) {
+    delete optimized.thinking;
+    // Convert tool_choice:required → tool_choice:auto (GLM supports auto, not required)
+    if (optimized.tool_choice && optimized.tool_choice.type === 'required') {
+      optimized.tool_choice = { type: 'auto' };
+    }
+    // Remove any object-type tool_choice (GLM only supports string types)
+    if (optimized.tool_choice && typeof optimized.tool_choice === 'object' && optimized.tool_choice.type === 'tool') {
+      delete optimized.tool_choice;
+    }
+  }
+
   // 1. PROMPT CACHING — Add cache_control for Anthropic models
   if (opts.enablePromptCache && !model.includes('gemini')) {
     optimized.cache_control = optimized.cache_control || { type: 'ephemeral' };
@@ -185,7 +201,10 @@ function optimizeRequest({ body, role, model }) {
   }
 
   // 2. THINKING BUDGET — Control extended thinking tokens
-  if (opts.thinkingBudget && !model.includes('gemini')) {
+  if (opts.thinkingBudget === 0) {
+    // Explicitly disabled for this role (e.g. librarian) — strip any thinking the client sent
+    delete optimized.thinking;
+  } else if (opts.thinkingBudget && !model.includes('gemini')) {
     const userBudget = config.thinkingBudget || 4096;
     const effectiveBudget = Math.min(opts.thinkingBudget, userBudget);
 
@@ -221,6 +240,19 @@ function optimizeRequest({ body, role, model }) {
   if (opts.trimContext && optimized.messages) {
     optimized.messages = trimMessageContext(optimized.messages);
   }
+
+  // Log optimizer decisions (debug level)
+  logger.debug({
+    event: 'request_optimized',
+    role,
+    model,
+    thinkingApplied: optimized.thinking ? optimized.thinking.budget_tokens : null,
+    thinkingRemoved: opts.thinkingBudget === 0 && body.thinking,
+    maxTokensSet: opts.maxTokens,
+    trimContext: opts.trimContext,
+    hasPromptCache: !!optimized.cache_control,
+    hasToolCache: optimized.tools?.some(t => t.cache_control),
+  });
 
   return optimized;
 }

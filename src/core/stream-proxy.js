@@ -94,6 +94,9 @@ async function streamWithResilience(params) {
   let totalEvents = 0;
   let lastEventTime = Date.now();
   let idleTimer = null;
+  const streamStartTime = Date.now();
+  let ttfbMs = null;
+  let headersSentBeforeError = false;
 
   // Idle timeout — no data from upstream for too long
   function resetIdleTimer() {
@@ -181,6 +184,8 @@ async function streamWithResilience(params) {
     // Start idle timer
     resetIdleTimer();
     tracker?.markTTFB();
+    ttfbMs = Date.now() - streamStartTime;
+    headersSentBeforeError = true; // Headers were sent successfully
 
     // Stream data through
     const reader = upstream.body.getReader
@@ -231,7 +236,10 @@ async function streamWithResilience(params) {
       model,
       provider,
       eventsReceived: totalEvents,
-      durationMs: Date.now() - (tracker?.startTime || Date.now()),
+      ttfbMs,
+      totalMs: Date.now() - streamStartTime,
+      abortCause: null,
+      fallbackTriggered: false,
     });
 
   } catch (err) {
@@ -250,10 +258,14 @@ async function streamWithResilience(params) {
       provider,
       cause: isTimeout ? 'TIMEOUT' : err.code || err.message,
       eventsReceived: totalEvents,
+      ttfbMs,
+      totalMs: Date.now() - streamStartTime,
       lastEventAge: Date.now() - lastEventTime,
       shouldFallback,
       fallbackReason: reason,
       streaming: true,
+      headersSentBeforeError,
+      abortCause: isTimeout ? 'timeout' : err.code || 'unknown',
     });
 
     if (shouldFallback) {

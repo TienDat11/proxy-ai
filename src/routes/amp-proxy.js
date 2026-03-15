@@ -60,8 +60,14 @@ const ANTHROPIC_ROLE_SET = new Set(['titling']);
  *           generationConfig:{maxOutputTokens,...},
  *           tools:[{functionDeclarations:[{name,description,parameters}]}],
  *           toolConfig:{functionCallingConfig:{mode:"ANY"|"AUTO"|"NONE"}} }
+ *
+ * @returns {{ body: object, diagnostics: object }} Translated body + diagnostics
  */
 function googleBodyToAnthropic(googleBody) {
+  // Track part types for diagnostics
+  const partsHistogram = { text: 0, functionCall: 0, functionResponse: 0, inlineData: 0, fileData: 0, unknown: 0 };
+  const droppedUnsupportedParts = [];
+
   const systemParts = googleBody.systemInstruction?.parts || [];
   const system = systemParts.map(p => p.text || '').join('').trim() || undefined;
 
@@ -73,9 +79,11 @@ function googleBodyToAnthropic(googleBody) {
     // Build Anthropic content blocks
     const content = parts.map(p => {
       if (p.text !== undefined) {
+        partsHistogram.text++;
         return { type: 'text', text: p.text };
       }
       if (p.functionCall) {
+        partsHistogram.functionCall++;
         // Model generated a tool call → Anthropic tool_use
         return {
           type:  'tool_use',
@@ -85,6 +93,7 @@ function googleBodyToAnthropic(googleBody) {
         };
       }
       if (p.functionResponse) {
+        partsHistogram.functionResponse++;
         // Tool result returned by user → Anthropic tool_result
         return {
           type:        'tool_result',
@@ -92,6 +101,17 @@ function googleBodyToAnthropic(googleBody) {
           content:     JSON.stringify(p.functionResponse.response || {}),
         };
       }
+      if (p.inlineData) {
+        partsHistogram.inlineData++;
+        droppedUnsupportedParts.push('inlineData');
+        return null;
+      }
+      if (p.fileData) {
+        partsHistogram.fileData++;
+        droppedUnsupportedParts.push('fileData');
+        return null;
+      }
+      partsHistogram.unknown++;
       return null;
     }).filter(Boolean);
 
@@ -125,7 +145,7 @@ function googleBodyToAnthropic(googleBody) {
   // AUTO → omit (Anthropic default)
 
   const genConfig = googleBody.generationConfig || {};
-  return {
+  const body = {
     messages,
     system,
     max_tokens:  genConfig.maxOutputTokens || 4096,
@@ -133,6 +153,16 @@ function googleBodyToAnthropic(googleBody) {
     ...(tools.length > 0  ? { tools }       : {}),
     ...(tool_choice       ? { tool_choice }  : {}),
   };
+
+  const diagnostics = {
+    partsHistogram,
+    droppedUnsupportedParts: [...new Set(droppedUnsupportedParts)],
+    hasTools: tools.length > 0,
+    toolMode: fcMode || 'AUTO',
+    messageCount: messages.length,
+  };
+
+  return { body, diagnostics };
 }
 
 /**
@@ -901,14 +931,25 @@ async function handleGoogleGenerate(req, res, googleModel, isStreaming, googleOp
   }
 
   // Convert Google request → Anthropic format, then optimize
+  const { body: anthropicBodyBase, diagnostics: googleDiagnostics } = googleBodyToAnthropic(req.body);
   const anthropicBody = {
-    ...googleBodyToAnthropic(req.body),
+    ...anthropicBodyBase,
     // Google generateContent (non-streaming) should map to non-streaming Anthropic call.
     // streamGenerateContent keeps streaming behavior.
     stream: isStreaming,
   };
   const optimizedBody = optimizeRequest({ body: anthropicBody, role: detected.role, model });
   const timeoutMs     = config.getTimeout(detected.role);
+
+  // Log Google request diagnostics
+  logger.info({
+    event: 'google_request_diagnostics',
+    role: detected.role,
+    googleModel,
+    resolvedModel: model,
+    streaming: isStreaming,
+    ...googleDiagnostics,
+  });
 
   const tracker = new RequestTracker({
     role:           detected.role || 'unknown',
