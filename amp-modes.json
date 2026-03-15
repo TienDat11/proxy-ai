@@ -1,0 +1,60 @@
+{
+  "models": {
+    "smart/claude-opus-4-6": ["claude-opus-4.6", "gpt-5.4", "claude-sonnet-4-5"],
+    "rush/claude-haiku-4-5-20251001": ["gpt-5.4", "claude-opus-4.6", "gemini-2.5-flash"],
+    "rush/claude-haiku-4-5": ["gpt-5.4", "claude-opus-4.6", "gemini-2.5-flash"],
+    "deep/gpt-5.3-codex": ["gpt-5.4", "claude-opus-4.6", "gemini-2.5-pro"],
+    "oracle/gpt-5.4": ["gpt-5.4", "gpt-5.2", "gpt-5.3-codex"],
+    "librarian/claude-sonnet-4-6": ["claude-opus-4.6", "gpt-5.4", "gemini-2.5-pro"],
+    "search/gemini-3-flash": ["gemini-2.5-flash", "gpt-5.4", "claude-opus-4.6"],
+    "review/gemini-3-pro": ["gemini-2.5-pro", "gemini-2.5-flash", "gpt-5.4"],
+    "review/gemini-3-pro-preview": ["gemini-2.5-pro", "gemini-2.5-flash", "gpt-5.4"],
+    "handoff/gemini-3-flash": ["gemini-2.5-flash", "gpt-5.4", "claude-opus-4.6"],
+    "lookat/gemini-3-flash-preview": ["gemini-2.5-flash", "gemini-2.5-pro", "gpt-5.4"],
+    "painter/gemini-3-pro-image": ["gemini-2.5-pro", "gemini-2.5-flash", "gpt-5.4"],
+    "titling/claude-haiku-4-5": ["gpt-5.4", "gemini-2.5-flash", "claude-opus-4.6"]
+  },
+
+  "timeouts": {
+    "oracle": 300000,
+    "deep": 300000,
+    "smart": 180000,
+    "rush": 60000,
+    "librarian": 240000,
+    "search": 90000,
+    "handoff": 60000,
+    "titling": 30000,
+    "review": 120000,
+    "lookat": 60000,
+    "painter": 120000,
+    "_default": 120000
+  },
+
+  "streaming": {
+    "keepAliveIntervalMs": 15000,
+    "maxRetries": 2,
+    "retryDelayMs": 500,
+    "idleTimeoutMs": 45000
+  },
+
+  "providers": {
+    "ramclouds": {
+      "baseUrl": "${RAMCLOUDS_BASE_URL}",
+      "apiKey": "${RAMCLOUDS_API_KEY}",
+      "priority": 1
+    },
+    "gemini": {
+      "baseUrl": "${GEMINI_BASE_URL}",
+      "apiKey": "${GEMINI_API_KEY}",
+      "priority": 2
+    }
+  },
+
+  "logging": {
+    "level": "INFO",
+    "file": "./logs/proxy.log",
+    "maxFileSize": "10MB",
+    "maxFiles": 5,
+    "console": true
+  }
+}

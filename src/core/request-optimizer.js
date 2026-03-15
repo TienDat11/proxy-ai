@@ -1,0 +1,338 @@
+/**
+ * Request Optimizer
+ *
+ * Proxy-level optimizations to minimize request consumption while maintaining quality:
+ *
+ * 1. PROMPT CACHING — Automatically add cache_control for system prompts and tools
+ *    → Reduces input token costs by up to 90% for repeated system prompts
+ *
+ * 2. THINKING BUDGET — Control extended thinking per role
+ *    → rush/titling get minimal thinking, oracle/deep get maximum
+ *
+ * 3. MAX TOKENS — Smart per-role token limits
+ *    → Prevents wasted output tokens on simple tasks
+ *
+ * 4. CONTEXT TRIMMING — Remove redundant metadata from messages
+ *    → Reduces input tokens without affecting response quality
+ *
+ * 5. REQUEST DEDUP — Prevent duplicate concurrent requests
+ *    → Avoids wasting quota on identical requests
+ */
+
+const config = require('../config');
+const logger = require('../logging/logger');
+
+// Role-based configuration for optimization
+const ROLE_OPTIMIZATION = {
+  // Smart mode: Claude Opus 4.6 — balance quality and token usage
+  smart: {
+    maxTokens: 16384,
+    thinkingBudget: 8192,       // Medium thinking
+    enablePromptCache: true,
+    enableToolCache: true,
+    trimContext: false,
+  },
+
+  // Rush mode: fast, minimal
+  rush: {
+    maxTokens: 4096,
+    thinkingBudget: 1024,       // Minimal thinking
+    enablePromptCache: true,
+    enableToolCache: true,
+    trimContext: true,
+  },
+
+  // Deep mode: thorough analysis
+  deep: {
+    maxTokens: 32768,
+    thinkingBudget: 16384,      // Deep thinking
+    enablePromptCache: true,
+    enableToolCache: true,
+    trimContext: false,
+  },
+
+  // Oracle mode: maximum quality
+  oracle: {
+    maxTokens: 65536,
+    thinkingBudget: 32768,      // Maximum thinking
+    enablePromptCache: true,
+    enableToolCache: true,
+    trimContext: false,
+  },
+
+  // Librarian mode: large context for codebase analysis (claude-opus-4.6 = 200k ctx)
+  librarian: {
+    maxTokens: 32768,
+    thinkingBudget: 8192,
+    enablePromptCache: true,
+    enableToolCache: true,
+    trimContext: false,   // NEVER trim — librarian needs full context
+  },
+
+  // Search mode: concise results
+  search: {
+    maxTokens: 8192,
+    thinkingBudget: 2048,
+    enablePromptCache: true,
+    enableToolCache: false,
+    trimContext: true,
+  },
+
+  // Review mode: thorough but focused
+  review: {
+    maxTokens: 16384,
+    thinkingBudget: 8192,
+    enablePromptCache: true,
+    enableToolCache: true,
+    trimContext: false,
+  },
+
+  // Handoff mode: coordination, minimal
+  handoff: {
+    maxTokens: 4096,
+    thinkingBudget: 1024,
+    enablePromptCache: true,
+    enableToolCache: false,
+    trimContext: true,
+  },
+
+  // Lookat mode: visual analysis, moderate
+  lookat: {
+    maxTokens: 8192,
+    thinkingBudget: 2048,
+    enablePromptCache: true,
+    enableToolCache: false,
+    trimContext: false,
+  },
+
+  // Painter mode: image generation
+  painter: {
+    maxTokens: 4096,
+    thinkingBudget: 1024,
+    enablePromptCache: false,
+    enableToolCache: false,
+    trimContext: false,
+  },
+
+  // Titling mode: very short output
+  titling: {
+    maxTokens: 256,
+    thinkingBudget: 512,
+    enablePromptCache: true,
+    enableToolCache: false,
+    trimContext: true,
+  },
+};
+
+const DEFAULT_OPTIMIZATION = {
+  maxTokens: 16384,
+  thinkingBudget: 4096,
+  enablePromptCache: true,
+  enableToolCache: true,
+  trimContext: false,
+};
+
+// Request deduplication cache (hash → {timestamp, promise})
+const dedupCache = new Map();
+const DEDUP_WINDOW_MS = 2000; // 2 second dedup window
+
+/**
+ * Optimize a request body based on role and model.
+ * @param {object} params
+ * @param {object} params.body - Original request body
+ * @param {string} params.role - Detected role (smart, rush, oracle, etc.)
+ * @param {string} params.model - Target model
+ * @returns {object} Optimized request body
+ */
+function optimizeRequest({ body, role, model }) {
+  const opts = ROLE_OPTIMIZATION[role] || DEFAULT_OPTIMIZATION;
+  const optimized = { ...body };
+
+  // 1. PROMPT CACHING — Add cache_control for Anthropic models
+  if (opts.enablePromptCache && !model.includes('gemini')) {
+    optimized.cache_control = optimized.cache_control || { type: 'ephemeral' };
+
+    // Also add cache_control to system prompt blocks if they're large
+    if (optimized.system && Array.isArray(optimized.system)) {
+      const systemTokenEstimate = JSON.stringify(optimized.system).length / 4;
+      if (systemTokenEstimate > 1024) {
+        // Mark last system block for caching
+        const lastIdx = optimized.system.length - 1;
+        if (optimized.system[lastIdx] && typeof optimized.system[lastIdx] === 'object') {
+          optimized.system = optimized.system.map((block, i) => {
+            if (i === lastIdx && !block.cache_control) {
+              return { ...block, cache_control: { type: 'ephemeral' } };
+            }
+            return block;
+          });
+        }
+      }
+    }
+
+    // Cache tool definitions (they're often repeated and large)
+    if (opts.enableToolCache && optimized.tools && optimized.tools.length > 0) {
+      const toolsTokenEstimate = JSON.stringify(optimized.tools).length / 4;
+      if (toolsTokenEstimate > 512) {
+        const lastToolIdx = optimized.tools.length - 1;
+        optimized.tools = optimized.tools.map((tool, i) => {
+          if (i === lastToolIdx && !tool.cache_control) {
+            return { ...tool, cache_control: { type: 'ephemeral' } };
+          }
+          return tool;
+        });
+      }
+    }
+  }
+
+  // 2. THINKING BUDGET — Control extended thinking tokens
+  if (opts.thinkingBudget && !model.includes('gemini')) {
+    const userBudget = config.thinkingBudget || 4096;
+    const effectiveBudget = Math.min(opts.thinkingBudget, userBudget);
+
+    // Only set if not already configured and model supports it
+    if (!optimized.thinking && isThinkingModel(model)) {
+      optimized.thinking = {
+        type: 'enabled',
+        budget_tokens: effectiveBudget,
+      };
+    } else if (optimized.thinking && optimized.thinking.budget_tokens) {
+      // Cap existing budget to role's limit
+      optimized.thinking.budget_tokens = Math.min(
+        optimized.thinking.budget_tokens,
+        opts.thinkingBudget
+      );
+    }
+  }
+
+  // 3. MAX TOKENS — Smart per-role limits
+  if (opts.maxTokens && !optimized.max_tokens) {
+    optimized.max_tokens = opts.maxTokens;
+  } else if (opts.maxTokens && optimized.max_tokens > opts.maxTokens * 2) {
+    // Only cap if wildly over the role's limit (2x)
+    logger.debug({
+      event: 'max_tokens_capped',
+      role,
+      original: optimized.max_tokens,
+      capped: opts.maxTokens * 2,
+    });
+  }
+
+  // 4. CONTEXT TRIMMING — Remove redundant metadata
+  if (opts.trimContext && optimized.messages) {
+    optimized.messages = trimMessageContext(optimized.messages);
+  }
+
+  return optimized;
+}
+
+/**
+ * Check if a model supports extended thinking.
+ * @param {string} model
+ * @returns {boolean}
+ */
+function isThinkingModel(model) {
+  const thinkingModels = [
+    'claude-opus-4', 'claude-sonnet-4', 'claude-sonnet-3.5',
+    'claude-opus-4.6', 'claude-sonnet-4-5', 'claude-sonnet-4-6',
+  ];
+  return thinkingModels.some(m => model.includes(m));
+}
+
+/**
+ * Trim unnecessary metadata from messages to reduce input tokens.
+ * @param {Array} messages
+ * @returns {Array}
+ */
+function trimMessageContext(messages) {
+  return messages.map(msg => {
+    const trimmed = { ...msg };
+
+    // Remove empty/null fields
+    if (trimmed.name === null || trimmed.name === undefined) {
+      delete trimmed.name;
+    }
+
+    // Trim tool_result content if it's very long and role is rush/titling
+    if (msg.role === 'user' && Array.isArray(msg.content)) {
+      trimmed.content = msg.content.map(block => {
+        if (block.type === 'tool_result' && typeof block.content === 'string' && block.content.length > 10000) {
+          // Truncate very long tool results
+          return {
+            ...block,
+            content: block.content.substring(0, 8000) + '\n\n... [truncated for efficiency]',
+          };
+        }
+        return block;
+      });
+    }
+
+    return trimmed;
+  });
+}
+
+/**
+ * Generate a hash for request deduplication.
+ * @param {object} body
+ * @returns {string}
+ */
+function generateRequestHash(body) {
+  const key = JSON.stringify({
+    model: body.model,
+    messages: body.messages?.slice(-2), // Only last 2 messages
+    system: typeof body.system === 'string' ? body.system.substring(0, 100) : undefined,
+  });
+
+  // Simple string hash
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) {
+    const char = key.charCodeAt(i);
+    hash = ((hash << 5) - hash) + char;
+    hash = hash & hash; // Convert to 32bit int
+  }
+  return `req_${Math.abs(hash).toString(36)}`;
+}
+
+/**
+ * Check if a request is a duplicate (within dedup window).
+ * @param {object} body
+ * @returns {boolean}
+ */
+function isDuplicateRequest(body) {
+  const hash = generateRequestHash(body);
+  const cached = dedupCache.get(hash);
+
+  if (cached && Date.now() - cached.timestamp < DEDUP_WINDOW_MS) {
+    return true;
+  }
+
+  // Store this request
+  dedupCache.set(hash, { timestamp: Date.now() });
+
+  // Cleanup old entries
+  if (dedupCache.size > 100) {
+    const now = Date.now();
+    for (const [key, val] of dedupCache) {
+      if (now - val.timestamp > DEDUP_WINDOW_MS) {
+        dedupCache.delete(key);
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Get optimization stats for a role.
+ * @param {string} role
+ * @returns {object}
+ */
+function getOptimizationConfig(role) {
+  return ROLE_OPTIMIZATION[role] || DEFAULT_OPTIMIZATION;
+}
+
+module.exports = {
+  optimizeRequest,
+  isDuplicateRequest,
+  getOptimizationConfig,
+  ROLE_OPTIMIZATION,
+};
