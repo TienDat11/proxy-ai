@@ -1,0 +1,29 @@
+{
+  "contents": [
+    {
+      "role": "user",
+      "parts": [{ "text": "Search for recent AI papers" }]
+    }
+  ],
+  "tools": [
+    {
+      "functionDeclarations": [
+        {
+          "name": "web_search",
+          "description": "Search the web",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "query": { "type": "string" }
+            },
+            "required": ["query"]
+          }
+        }
+      ]
+    }
+  ],
+  "generationConfig": {
+    "maxOutputTokens": 4096,
+    "temperature": 0.7
+  }
+}

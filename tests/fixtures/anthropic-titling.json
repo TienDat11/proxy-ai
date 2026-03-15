@@ -1,0 +1,7 @@
+{
+  "messages": [
+    { "role": "user", "content": "Generate a short title for a blog post about AI" }
+  ],
+  "max_tokens": 256,
+  "stream": false
+}

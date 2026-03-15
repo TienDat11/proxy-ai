@@ -1,0 +1,11 @@
+{
+  "contents": [
+    {
+      "role": "user",
+      "parts": [{ "text": "Generate an image of a sunset" }]
+    }
+  ],
+  "generationConfig": {
+    "responseModalities": ["IMAGE"]
+  }
+}
