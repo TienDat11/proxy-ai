@@ -45,7 +45,183 @@ const PASSTHROUGH_TIMEOUT_MS = 60_000;
 const PROVIDER_MESSAGES_RE  = /^\/api\/provider\/[^/]+\/v1\/messages$/;
 const PROVIDER_RESPONSES_RE = /^\/api\/provider\/[^/]+\/v1\/responses$/;
 
-// ─── Format translation: OpenAI Responses API → Anthropic Messages API ────────
+// Google Generative AI native API — e.g. /api/provider/google/v1beta1/publishers/google/models/gemini-3-flash-preview:generateContent
+const GOOGLE_GENERATE_RE = /^\/api\/provider\/google\/(v1beta|v1beta1)\/publishers\/google\/models\/([^:]+):(generateContent|streamGenerateContent)$/;
+
+const GOOGLE_ROLE_SET = new Set(['search', 'review', 'lookat', 'painter']);
+const ANTHROPIC_ROLE_SET = new Set(['titling']);
+
+// ─── Format translation: Google Generative AI ↔ Anthropic Messages ────────────
+
+/**
+ * Convert Google Generative AI request body → Anthropic Messages API format.
+ * Google: { contents:[{role,parts:[{text}|{functionCall}|{functionResponse}]}],
+ *           systemInstruction:{parts:[{text}]},
+ *           generationConfig:{maxOutputTokens,...},
+ *           tools:[{functionDeclarations:[{name,description,parameters}]}],
+ *           toolConfig:{functionCallingConfig:{mode:"ANY"|"AUTO"|"NONE"}} }
+ */
+function googleBodyToAnthropic(googleBody) {
+  const systemParts = googleBody.systemInstruction?.parts || [];
+  const system = systemParts.map(p => p.text || '').join('').trim() || undefined;
+
+  // Convert contents (handling text, functionCall, functionResponse parts)
+  const messages = (googleBody.contents || []).map(c => {
+    const role = c.role === 'model' ? 'assistant' : 'user';
+    const parts = c.parts || [];
+
+    // Build Anthropic content blocks
+    const content = parts.map(p => {
+      if (p.text !== undefined) {
+        return { type: 'text', text: p.text };
+      }
+      if (p.functionCall) {
+        // Model generated a tool call → Anthropic tool_use
+        return {
+          type:  'tool_use',
+          id:    `call_${p.functionCall.name}_${Date.now()}`,
+          name:  p.functionCall.name,
+          input: p.functionCall.args || {},
+        };
+      }
+      if (p.functionResponse) {
+        // Tool result returned by user → Anthropic tool_result
+        return {
+          type:        'tool_result',
+          tool_use_id: `call_${p.functionResponse.name}_${Date.now()}`,
+          content:     JSON.stringify(p.functionResponse.response || {}),
+        };
+      }
+      return null;
+    }).filter(Boolean);
+
+    if (content.length === 0) return null;
+
+    // Simplify to string if all text blocks
+    const allText = content.every(b => b.type === 'text');
+    return {
+      role,
+      content: allText ? content.map(b => b.text).join('') : content,
+    };
+  }).filter(Boolean);
+
+  // Convert Google functionDeclarations → Anthropic tools
+  const tools = [];
+  for (const toolGroup of (googleBody.tools || [])) {
+    for (const fn of (toolGroup.functionDeclarations || [])) {
+      tools.push({
+        name:         fn.name,
+        description:  fn.description || '',
+        input_schema: fn.parameters || { type: 'object', properties: {} },
+      });
+    }
+  }
+
+  // Convert Google toolConfig → Anthropic tool_choice
+  let tool_choice;
+  const fcMode = googleBody.toolConfig?.functionCallingConfig?.mode;
+  if (fcMode === 'ANY')  tool_choice = { type: 'any' };
+  if (fcMode === 'NONE') tool_choice = { type: 'none' };
+  // AUTO → omit (Anthropic default)
+
+  const genConfig = googleBody.generationConfig || {};
+  return {
+    messages,
+    system,
+    max_tokens:  genConfig.maxOutputTokens || 4096,
+    temperature: genConfig.temperature !== undefined ? genConfig.temperature : undefined,
+    ...(tools.length > 0  ? { tools }       : {}),
+    ...(tool_choice       ? { tool_choice }  : {}),
+  };
+}
+
+/**
+ * Convert Anthropic non-streaming JSON response → Google Generative AI format.
+ * Handles both text and tool_use content blocks.
+ */
+function anthropicToGoogleJson(anthropicJson, model) {
+  const parts = [];
+  for (const block of (anthropicJson.content || [])) {
+    if (block.type === 'text') {
+      parts.push({ text: block.text });
+    } else if (block.type === 'tool_use') {
+      // Anthropic tool_use → Google functionCall
+      parts.push({
+        functionCall: {
+          name: block.name,
+          args: block.input || {},
+        },
+      });
+    }
+  }
+  if (parts.length === 0) parts.push({ text: '' });
+
+  const usage = anthropicJson.usage || {};
+  return {
+    candidates: [{
+      content:      { role: 'model', parts },
+      finishReason: anthropicJson.stop_reason === 'tool_use' ? 'STOP' : 'STOP',
+      index:        0,
+      safetyRatings: [],
+    }],
+    usageMetadata: {
+      promptTokenCount:     usage.input_tokens  || 0,
+      candidatesTokenCount: usage.output_tokens || 0,
+      totalTokenCount:      (usage.input_tokens || 0) + (usage.output_tokens || 0),
+    },
+    modelVersion: model,
+  };
+}
+
+function inferRoleFromGooglePath(pathname) {
+  if (/\/(search|review|lookat|painter)\//i.test(pathname)) {
+    return pathname.match(/\/(search|review|lookat|painter)\//i)[1].toLowerCase();
+  }
+  if (/\/titling\//i.test(pathname)) {
+    return 'titling';
+  }
+  return null;
+}
+
+function resolvePipeline({ detectedRole, pathRole, incomingPath, operation, isStreaming }) {
+  const role = detectedRole || pathRole || null;
+  const googleOperation = operation || null;
+
+  if (role && GOOGLE_ROLE_SET.has(role)) {
+    logger.info({
+      event: 'mode_route_mapping',
+      role,
+      incomingPath,
+      selectedPipeline: 'google_native',
+      googleOperation,
+      isStreaming,
+    });
+    return { role, selectedPipeline: 'google_native' };
+  }
+
+  if (role && ANTHROPIC_ROLE_SET.has(role)) {
+    logger.info({
+      event: 'mode_route_mapping',
+      role,
+      incomingPath,
+      selectedPipeline: 'anthropic_messages',
+      googleOperation,
+      isStreaming,
+    });
+    return { role, selectedPipeline: 'anthropic_messages' };
+  }
+
+  logger.info({
+    event: 'mode_route_mapping',
+    role: role || 'unknown',
+    incomingPath,
+    selectedPipeline: 'default',
+    googleOperation,
+    isStreaming,
+  });
+  return { role, selectedPipeline: 'default' };
+}
+
 
 /**
  * Translate an OpenAI Responses API body to Anthropic Messages API format.
@@ -561,58 +737,87 @@ async function doWebSearch(query) {
  * Response format AMP expects: { results: [{ title, url, snippet, content }], query }
  */
 async function handleWebSearch2(req, res) {
-  // DEBUG — log toàn bộ request để tìm field name thực tế AMP gửi
-  logger.info({
-    event:      'debug_websearch2_raw',
-    urlQuery:   req.query,
-    bodyKeys:   req.body ? Object.keys(req.body) : [],
-    bodyRaw:    req.body,
-    queryParam: req.query.webSearch2,
-  });
+  // AMP gửi body dạng RPC: { method: "webSearch2", params: { objective, searchQueries: string[], maxResults, ... } }
+  const params = req.body?.params || {};
 
-  // Thử tất cả field names phổ biến + lấy từ URL query param nếu có giá trị
-  const query = (req.query.webSearch2 && req.query.webSearch2 !== '' ? req.query.webSearch2 : '') ||
-    req.body?.query       ||
-    req.body?.q           ||
-    req.body?.searchQuery ||
-    req.body?.text        ||
-    req.body?.search      ||
-    req.body?.keyword     ||
-    req.body?.keywords    ||
-    req.body?.term        ||
-    '';
+  // Dùng objective làm primary query (mô tả mục tiêu nghiên cứu),
+  // fallback sang searchQueries[0], rồi join tất cả queries nếu cần.
+  const query =
+    params.objective ||
+    (Array.isArray(params.searchQueries) ? params.searchQueries[0] : params.searchQueries) ||
+    req.body?.query || req.body?.q || '';
+
+  // Nếu có nhiều searchQueries, tìm từng query và merge kết quả
+  const allQueries = Array.isArray(params.searchQueries) && params.searchQueries.length > 1
+    ? params.searchQueries
+    : [query].filter(Boolean);
 
   logger.info({
-    event:  'websearch2_intercept',
-    query:  query.substring(0, 100),
-    source: 'webSearch2',
+    event:      'websearch2_intercept',
+    objective:  (params.objective || '').substring(0, 100),
+    queries:    allQueries.map(q => q.substring(0, 80)),
+    maxResults: params.maxResults,
+    source:     'webSearch2',
   });
 
   if (!query) {
-    return res.json({ results: [], query: '' });
+    return res.json({ ok: true, result: { results: [], showParallelAttribution: false } });
   }
 
-  const results = await doWebSearch(query);
-  return res.json({ results, query });
+  // Search từng query, merge và dedup theo URL
+  const seen = new Set();
+  const merged = [];
+
+  for (const q of allQueries) {
+    const results = await doWebSearch(q);
+    for (const r of results) {
+      if (!seen.has(r.url)) {
+        seen.add(r.url);
+        merged.push(r);
+      }
+    }
+    if (merged.length >= (params.maxResults || 10)) break;
+  }
+
+  const finalResults = merged.slice(0, params.maxResults || 10);
+  logger.info({ event: 'websearch2_done', count: finalResults.length, query: query.substring(0, 80) });
+  // Amp CLI expects: { ok: true, result: { results: [...], showParallelAttribution: false } }
+  // Source: ~/.amp/package/dist/main.js — K.result.results is what Amp reads
+  return res.json({
+    ok: true,
+    result: {
+      results: finalResults,
+      showParallelAttribution: false,
+    },
+  });
 }
 
 // ─── extractWebPageContent intercept ─────────────────────────────────────────
 
 /**
  * Handle AMP's built-in extractWebPageContent — fetch trực tiếp thay vì qua ampcode.com.
- * AMP calls: POST /api/internal?extractWebPageContent  body: { url, pageUrl }
- * Response format AMP expects: { content: "...", url: "..." }
+ * AMP calls: POST /api/internal?extractWebPageContent
+ * Body RPC format: { method: "extractWebPageContent", params: { url, objective, forceRefetch, isFreeTierRequest, thread } }
+ *
+ * Response format (from ~/.amp/package/dist/main.js):
+ *   if(!K.ok) throw Error(K.error.message||K.error.code);
+ *   let z = K.result;
+ *   G = z.excerpts?.length > 0 ? z.excerpts.join("\n---\n") : z.fullContent || "(no content)";
+ * → Must return: { ok: true, result: { fullContent: "...", excerpts: [] } }
  */
 async function handleExtractWebPage(req, res) {
-  const url = req.body?.url || req.body?.pageUrl || '';
+  // AMP gửi body dạng RPC: { method: "extractWebPageContent", params: { url, objective, ... } }
+  const params = req.body?.params || {};
+  const url = params.url || params.pageUrl || req.body?.url || req.body?.pageUrl || '';
 
   logger.info({
-    event: 'extractWebPage_intercept',
-    url:   url.substring(0, 100),
+    event:     'extractWebPage_intercept',
+    url:       url.substring(0, 100),
+    objective: (params.objective || '').substring(0, 80),
   });
 
   if (!url) {
-    return res.json({ content: '', url: '' });
+    return res.json({ ok: true, result: { fullContent: '', excerpts: [] } });
   }
 
   try {
@@ -621,26 +826,210 @@ async function handleExtractWebPage(req, res) {
         'User-Agent': 'Mozilla/5.0 (compatible; amp-turbo-proxy/1.0)',
         'Accept':     'text/html,application/xhtml+xml,text/plain',
       },
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(15_000),
     });
 
     const html = await pageRes.text();
 
     // Strip HTML tags để lấy plain text
-    const content = html
+    const fullContent = html
       .replace(/<script[\s\S]*?<\/script>/gi, '')
       .replace(/<style[\s\S]*?<\/style>/gi, '')
       .replace(/<[^>]+>/g, ' ')
       .replace(/\s{2,}/g, ' ')
       .trim()
-      .substring(0, 8000);
+      .substring(0, 50_000); // Amp truncates at 262144 bytes; we cap at 50KB for safety
 
-    logger.info({ event: 'extractWebPage_success', url: url.substring(0, 80) });
-    return res.json({ content, url });
+    logger.info({ event: 'extractWebPage_success', url: url.substring(0, 80), chars: fullContent.length });
+
+    // Amp CLI reads K.result.excerpts first, falls back to K.result.fullContent
+    return res.json({
+      ok: true,
+      result: {
+        fullContent,
+        excerpts: [],   // no excerpt splitting — Amp will use fullContent
+      },
+    });
 
   } catch (err) {
     logger.warn({ event: 'extractWebPage_fail', url: url.substring(0, 80), error: err.message });
-    return res.json({ content: '', url });
+    // Return ok:false so Amp shows a proper error instead of crashing
+    return res.json({ ok: false, error: { message: err.message, code: 'FETCH_FAILED' } });
+  }
+}
+
+// ─── Google Generative AI API intercept ──────────────────────────────────────
+
+/**
+ * Handle Google Generative AI API requests (used by handoff/lookat/search roles).
+ * Amp CLI dispatches these via google-genai-sdk to:
+ *   POST /api/provider/google/v1beta1/publishers/google/models/:model:(generateContent|streamGenerateContent)
+ *
+ * We intercept, translate Google format → Anthropic, route to Ramclouds, translate back.
+ */
+async function handleGoogleGenerate(req, res, googleModel, isStreaming, googleOperation = 'generateContent') {
+  // Detect role and resolve model from our amp-modes config
+  const detected = detectRole(googleModel);
+  const pathRole = inferRoleFromGooglePath(req.path);
+  const pipelineDecision = resolvePipeline({
+    detectedRole: detected.role,
+    pathRole,
+    incomingPath: req.path,
+    operation: googleOperation,
+    isStreaming,
+  });
+  const { primaryModel, chain } = resolveModel({
+    ...detected,
+    role: pipelineDecision.role || detected.role,
+  });
+  const model = getFirstHealthy(chain) || primaryModel;
+
+  logger.info({
+    event:         'google_api_intercept',
+    googleModel,
+    resolvedRole:  detected.role,
+    resolvedModel: model,
+    isStreaming,
+    chain,
+    hasTools:      Array.isArray(req.body?.tools) && req.body.tools.length > 0,
+    toolMode:      req.body?.toolConfig?.functionCallingConfig?.mode,
+  });
+
+  const provider = config.getPrimaryProvider();
+  if (!provider) {
+    return res.status(503).json({ error: { code: 503, message: 'No provider configured', status: 'UNAVAILABLE' } });
+  }
+
+  // Convert Google request → Anthropic format, then optimize
+  const anthropicBody = {
+    ...googleBodyToAnthropic(req.body),
+    // Google generateContent (non-streaming) should map to non-streaming Anthropic call.
+    // streamGenerateContent keeps streaming behavior.
+    stream: isStreaming,
+  };
+  const optimizedBody = optimizeRequest({ body: anthropicBody, role: detected.role, model });
+  const timeoutMs     = config.getTimeout(detected.role);
+
+  const tracker = new RequestTracker({
+    role:           detected.role || 'unknown',
+    modelRequested: googleModel,
+    modelUsed:      model,
+    provider:       provider.name,
+    streaming:      isStreaming,
+  });
+
+  if (isStreaming) {
+    // Streaming: convert Anthropic SSE → Google SSE chunks
+    if (!res.headersSent) {
+      res.writeHead(200, {
+        'Content-Type':  'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection':    'keep-alive',
+        'Access-Control-Allow-Origin': '*',
+      });
+    }
+
+    const controller  = new AbortController();
+    const totalTimer  = setTimeout(() => controller.abort(), timeoutMs);
+    const heartbeat   = setInterval(() => { if (!res.writableEnded) res.write(': heartbeat\n\n'); }, 15_000);
+
+    try {
+      const { url, options } = buildUpstreamRequest({
+        provider: provider.name,
+        path:     '/v1/messages',
+        model,
+        body:     { ...optimizedBody, stream: true },
+        headers:  {},
+        stream:   true,
+        signal:   controller.signal,
+      });
+
+      const upstream = await fetch(url, options);
+      if (!upstream.ok) {
+        const errText = await upstream.text().catch(() => '');
+        logger.error({ event: 'google_stream_upstream_error', status: upstream.status, body: errText.substring(0, 200) });
+        if (!res.writableEnded) { res.write(`data: ${JSON.stringify({ error: { message: `Upstream ${upstream.status}` } })}\n\n`); res.end(); }
+        return;
+      }
+
+      tracker.markTTFBStart();
+      const reader  = upstream.body.getReader ? upstream.body.getReader() : null;
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      const processLine = (line) => {
+        if (!line.startsWith('data: ')) return;
+        const jsonStr = line.slice(6).trim();
+        if (!jsonStr || jsonStr === '[DONE]') return;
+        let evt; try { evt = JSON.parse(jsonStr); } catch { return; }
+
+        if (evt.type === 'message_start') tracker.markTTFB();
+
+        if (evt.type === 'content_block_delta' && evt.delta?.type === 'text_delta') {
+          const chunk = { candidates: [{ content: { role: 'model', parts: [{ text: evt.delta.text || '' }] }, index: 0 }] };
+          if (!res.writableEnded) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        } else if (evt.type === 'message_stop') {
+          const finalChunk = { candidates: [{ content: { role: 'model', parts: [{ text: '' }] }, finishReason: 'STOP', index: 0 }] };
+          if (!res.writableEnded) res.write(`data: ${JSON.stringify(finalChunk)}\n\n`);
+        }
+      };
+
+      if (reader) {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n'); buffer = lines.pop();
+          for (const line of lines) processLine(line.trimEnd());
+        }
+        if (buffer.trim()) processLine(buffer.trimEnd());
+      }
+
+      tracker.markComplete(1);
+      logger.info({ event: 'google_stream_complete', role: detected.role, model });
+
+    } catch (err) {
+      logger.error({ event: 'google_stream_error', error: err.message });
+    } finally {
+      clearTimeout(totalTimer);
+      clearInterval(heartbeat);
+      if (!res.writableEnded) res.end();
+    }
+
+  } else {
+    // Non-streaming: fetch Anthropic response → translate to Google JSON
+    try {
+      const { url, options } = buildUpstreamRequest({
+        provider: provider.name,
+        path:     '/v1/messages',
+        model,
+        body:     { ...optimizedBody, stream: false },
+        headers:  {},
+        stream:   false,
+        signal:   AbortSignal.timeout(timeoutMs),
+      });
+
+      const upstream = await fetch(url, options);
+      const text     = await upstream.text();
+
+      if (!upstream.ok) {
+        logger.error({ event: 'google_upstream_error', status: upstream.status, body: text.substring(0, 200) });
+        return res.status(502).json({ error: { code: 502, message: 'Upstream error', status: 'INTERNAL' } });
+      }
+
+      const anthropicJson  = JSON.parse(text);
+      const googleResponse = anthropicToGoogleJson(anthropicJson, model);
+
+      tracker.markComplete(1);
+      logger.info({ event: 'google_api_success', role: detected.role, model });
+      return res.json(googleResponse);
+
+    } catch (err) {
+      logger.error({ event: 'google_api_error', error: err.message });
+      if (!res.headersSent) {
+        return res.status(502).json({ error: { code: 502, message: err.message, status: 'INTERNAL' } });
+      }
+    }
   }
 }
 
@@ -761,13 +1150,33 @@ async function passthroughToAmp(req, res) {
  * @param {boolean} [opts.isResponsesRequest=false] - When true, translate response back to OpenAI Responses API format
  */
 async function runAIRoutingPipeline({ res, req, detected, chain, primaryModel, model, anthropicBody, modelStr, logEvent, isResponsesRequest = false }) {
-  const stream = anthropicBody.stream !== false;
+  // Anthropic Messages API default is NON-streaming when `stream` is omitted.
+  // Important for tool helper calls (e.g. handoff create_handoff_context) that use messages.create() without stream:true.
+  const stream = anthropicBody.stream === true;
+  const ingressStartTime = Date.now();
 
   // 4. Optimise request (prompt cache, thinking budget, per-role max_tokens)
   const optimizedBody = optimizeRequest({
     body:  anthropicBody,
     role:  detected.role,
     model,
+  });
+
+  // Shape log to compare requests across models/roles (useful for latency debugging)
+  logger.info({
+    event:          'request_shape',
+    role:           detected.role,
+    incomingModel:  modelStr,
+    resolvedModel:  model,
+    stream,
+    maxTokens:      optimizedBody.max_tokens,
+    hasThinking:    !!optimizedBody.thinking,
+    thinkingBudget: optimizedBody.thinking?.budget_tokens || 0,
+    messageCount:   Array.isArray(optimizedBody.messages) ? optimizedBody.messages.length : 0,
+    toolCount:      Array.isArray(optimizedBody.tools) ? optimizedBody.tools.length : 0,
+    systemLen:      typeof optimizedBody.system === 'string'
+      ? optimizedBody.system.length
+      : (Array.isArray(optimizedBody.system) ? JSON.stringify(optimizedBody.system).length : 0),
   });
 
   // 5. Role timeout
@@ -780,6 +1189,7 @@ async function runAIRoutingPipeline({ res, req, detected, chain, primaryModel, m
     modelUsed:      model,
     provider:       isGeminiModel(model) ? 'gemini-cli' : 'ramclouds',
     streaming:      stream,
+    requestStartTime: ingressStartTime,
   });
 
   logger.info({
@@ -793,6 +1203,22 @@ async function runAIRoutingPipeline({ res, req, detected, chain, primaryModel, m
     timeoutMs,
     isResponsesRequest,
   });
+
+  // Extra debug logging for handoff/lookat — these roles create new threads and read URLs
+  if (detected.role === 'handoff' || detected.role === 'lookat') {
+    const msgCount = optimizedBody.messages?.length || 0;
+    const lastMsg  = optimizedBody.messages?.[msgCount - 1];
+    logger.info({
+      event:       `${detected.role}_debug`,
+      requestId:   tracker.requestId,
+      model,
+      msgCount,
+      hasThinking: !!optimizedBody.thinking,
+      toolChoice:  optimizedBody.tool_choice?.type || 'none',
+      lastMsgRole: lastMsg?.role,
+      systemLen:   typeof optimizedBody.system === 'string' ? optimizedBody.system.length : JSON.stringify(optimizedBody.system || '').length,
+    });
+  }
 
   // 7. Route to the correct backend
   if (isGeminiModel(model)) {
@@ -912,6 +1338,26 @@ router.all('/api/*', (req, res, next) => {
   // extractWebPageContent — fetch page directly instead of via ampcode.com
   if (p === '/api/internal' && req.query.extractWebPageContent !== undefined) {
     return handleExtractWebPage(req, res);
+  }
+
+  // Google Generative AI native API — intercept and route to Ramclouds
+  // Path: /api/provider/google/v1beta1/publishers/google/models/:model:(generateContent|streamGenerateContent)
+  const googleMatch = GOOGLE_GENERATE_RE.exec(p);
+  if (googleMatch) {
+    const googleApiVersion = googleMatch[1];
+    const googleModel = googleMatch[2];
+    const operation   = googleMatch[3];
+    const isStreaming = operation === 'streamGenerateContent' || req.query.alt === 'sse';
+
+    logger.info({
+      event: 'google_route_match',
+      apiVersion: googleApiVersion,
+      incomingPath: p,
+      googleOperation: operation,
+      isStreaming,
+    });
+
+    return handleGoogleGenerate(req, res, googleModel, isStreaming, operation);
   }
 
   // Everything else → passthrough to ampcode.com
