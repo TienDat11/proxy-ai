@@ -801,6 +801,39 @@ async function doWebSearch(query) {
   return [];
 }
 
+function normalizeSearchQuery(query) {
+  if (!query || typeof query !== 'string') return '';
+  return query.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let idx = 0;
+  async function worker() {
+    while (idx < items.length) {
+      const i = idx++;
+      results[i] = await fn(items[i]);
+    }
+  }
+  const workers = Array.from({ length: Math.min(limit, items.length) }, worker);
+  await Promise.all(workers);
+  return results;
+}
+
+function mergeSearchResults(searchResultsByQuery, maxResults) {
+  const seen = new Set();
+  const merged = [];
+  for (const { results } of searchResultsByQuery) {
+    for (const r of (results || [])) {
+      if (r.url && !seen.has(r.url)) {
+        seen.add(r.url);
+        merged.push(r);
+      }
+    }
+  }
+  return merged.slice(0, maxResults || 10);
+}
+
 // ─── webSearch2 intercept ─────────────────────────────────────────────────────
 
 /**
@@ -820,39 +853,48 @@ async function handleWebSearch2(req, res) {
     req.body?.query || req.body?.q || '';
 
   // Nếu có nhiều searchQueries, tìm từng query và merge kết quả
-  const allQueries = Array.isArray(params.searchQueries) && params.searchQueries.length > 1
+  const rawQueries = Array.isArray(params.searchQueries) && params.searchQueries.length > 0
     ? params.searchQueries
     : [query].filter(Boolean);
 
+  const dedupedQueries = [];
+  const seenQueries = new Set();
+  for (const rawQuery of rawQueries) {
+    const normalized = normalizeSearchQuery(rawQuery);
+    if (!normalized || seenQueries.has(normalized)) continue;
+    seenQueries.add(normalized);
+    dedupedQueries.push(rawQuery.trim());
+  }
+
   logger.info({
-    event:      'websearch2_intercept',
-    objective:  (params.objective || '').substring(0, 100),
-    queries:    allQueries.map(q => q.substring(0, 80)),
-    maxResults: params.maxResults,
-    source:     'webSearch2',
+    event:        'websearch2_intercept',
+    objective:    (params.objective || '').substring(0, 100),
+    queries:      rawQueries.map(q => q.substring(0, 80)),
+    mergedQueries: rawQueries.length,
+    maxResults:   params.maxResults,
+    source:       'webSearch2',
   });
 
   if (!query) {
     return res.json({ ok: true, result: { results: [], showParallelAttribution: false } });
   }
 
-  // Search từng query, merge và dedup theo URL
-  const seen = new Set();
-  const merged = [];
+  // Parallel search với concurrency limit 3
+  const searchRuns = await mapWithConcurrency(dedupedQueries, 3, async (searchQuery) => ({
+    query: searchQuery,
+    results: await doWebSearch(searchQuery),
+  }));
 
-  for (const q of allQueries) {
-    const results = await doWebSearch(q);
-    for (const r of results) {
-      if (!seen.has(r.url)) {
-        seen.add(r.url);
-        merged.push(r);
-      }
-    }
-    if (merged.length >= (params.maxResults || 10)) break;
-  }
+  const finalResults = mergeSearchResults(searchRuns, params.maxResults || 10);
+  const avoidedModelTurns = Math.max(dedupedQueries.length - 1, 0);
 
-  const finalResults = merged.slice(0, params.maxResults || 10);
-  logger.info({ event: 'websearch2_done', count: finalResults.length, query: query.substring(0, 80) });
+  logger.info({
+    event:             'websearch2_done',
+    mergedQueries:    dedupedQueries.length,
+    avoidedModelTurns,
+    resultsOut:       finalResults.length,
+    concurrencyLimit: 3,
+  });
   // Amp CLI expects: { ok: true, result: { results: [...], showParallelAttribution: false } }
   // Source: ~/.amp/package/dist/main.js — K.result.results is what Amp reads
   return res.json({
