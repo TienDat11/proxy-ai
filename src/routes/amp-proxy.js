@@ -25,7 +25,7 @@ const { streamWithResilience,
 const { isGeminiModel,
         geminiStream,
         geminiRequest }         = require('../core/gemini-provider');
-const { optimizeRequest }       = require('../core/request-optimizer');
+const { optimizeRequest, getOrCreateCoalescedRequest } = require('../core/request-optimizer');
 const { buildUpstreamRequest }  = require('../core/provider');
 const RequestTracker            = require('../logging/request-tracker');
 const logger                    = require('../logging/logger');
@@ -1470,16 +1470,19 @@ async function runAIRoutingPipeline({ res, req, detected, chain, primaryModel, m
           tracker,
         });
       } else {
-        const response = await proxyNonStreaming({
-          provider:  provider.name,
-          path:      '/v1/messages',
-          model,
-          chain,
-          body:      optimizedBody,
-          headers:   req.headers,
-          role:      detected.role,
-          timeoutMs,
-          tracker,
+        const response = await getOrCreateCoalescedRequest({
+          body: optimizedBody,
+          execute: () => proxyNonStreaming({
+            provider:  provider.name,
+            path:      '/v1/messages',
+            model,
+            chain,
+            body:      optimizedBody,
+            headers:   req.headers,
+            role:      detected.role,
+            timeoutMs,
+            tracker,
+          }),
         });
         res.status(response.status);
         if (response.headers['content-type']) {

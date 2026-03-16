@@ -19,6 +19,7 @@
  *    → Avoids wasting quota on identical requests
  */
 
+const crypto = require('crypto');
 const config = require('../config');
 const logger = require('../logging/logger');
 
@@ -141,6 +142,9 @@ const DEFAULT_OPTIMIZATION = {
 // Request deduplication cache (hash → {timestamp, promise})
 const dedupCache = new Map();
 const DEDUP_WINDOW_MS = 2000; // 2 second dedup window
+
+// In-flight request coalescing — shared promise for identical concurrent non-streaming requests
+const inFlightRequests = new Map();
 
 /**
  * Optimize a request body based on role and model.
@@ -366,6 +370,28 @@ function estimateFillRatio({ estimatedInputTokens, maxTokens, reserveOutputToken
 }
 
 /**
+ * Create a short SHA-256 digest of a value for use in request hashing.
+ * @param {*} value
+ * @returns {string}
+ */
+function digestString(value) {
+  if (!value) return '';
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  return crypto.createHash('sha256').update(text).digest('hex').substring(0, 16);
+}
+
+/**
+ * Digest the last N messages for request identity.
+ * @param {Array} messages
+ * @param {number} [count=4]
+ * @returns {string}
+ */
+function getLastMessagesDigest(messages, count = 4) {
+  if (!Array.isArray(messages) || messages.length === 0) return '';
+  return digestString(messages.slice(-count));
+}
+
+/**
  * Generate a hash for request deduplication.
  * @param {object} body
  * @returns {string}
@@ -373,18 +399,10 @@ function estimateFillRatio({ estimatedInputTokens, maxTokens, reserveOutputToken
 function generateRequestHash(body) {
   const key = JSON.stringify({
     model: body.model,
-    messages: body.messages?.slice(-2), // Only last 2 messages
-    system: typeof body.system === 'string' ? body.system.substring(0, 100) : undefined,
+    systemDigest: digestString(body.system),
+    messagesDigest: getLastMessagesDigest(body.messages, 4),
   });
-
-  // Simple string hash
-  let hash = 0;
-  for (let i = 0; i < key.length; i++) {
-    const char = key.charCodeAt(i);
-    hash = ((hash << 5) - hash) + char;
-    hash = hash & hash; // Convert to 32bit int
-  }
-  return `req_${Math.abs(hash).toString(36)}`;
+  return crypto.createHash('sha256').update(key).digest('hex').substring(0, 16);
 }
 
 /**
@@ -417,6 +435,39 @@ function isDuplicateRequest(body) {
 }
 
 /**
+ * Coalesce identical in-flight non-streaming requests — share the result promise.
+ * @param {object} params
+ * @param {object} params.body - Request body for hashing
+ * @param {Function} params.execute - Async function that performs the actual request
+ * @returns {Promise<*>} Shared result promise
+ */
+async function getOrCreateCoalescedRequest({ body, execute }) {
+  const key = generateRequestHash(body);
+  const existing = inFlightRequests.get(key);
+  if (existing) {
+    existing.waiters += 1;
+    logger.info({
+      event: 'coalesced_request',
+      key,
+      savedRequests: existing.waiters,
+    });
+    return existing.promise;
+  }
+
+  const entry = {
+    waiters: 0,
+    promise: Promise.resolve().then(execute),
+  };
+  inFlightRequests.set(key, entry);
+
+  try {
+    return await entry.promise;
+  } finally {
+    inFlightRequests.delete(key);
+  }
+}
+
+/**
  * Get optimization stats for a role.
  * @param {string} role
  * @returns {object}
@@ -428,6 +479,7 @@ function getOptimizationConfig(role) {
 module.exports = {
   optimizeRequest,
   isDuplicateRequest,
+  getOrCreateCoalescedRequest,
   getOptimizationConfig,
   ROLE_OPTIMIZATION,
 };
