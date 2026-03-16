@@ -36,7 +36,18 @@
     "keepAliveIntervalMs": 15000,
     "maxRetries": 2,
     "retryDelayMs": 500,
-    "idleTimeoutMs": 45000
+    "idleTimeoutMs": 90000,
+    "idleTimeouts": {
+      "smart":     90000,
+      "oracle":    90000,
+      "deep":      90000,
+      "librarian": 90000,
+      "review":    90000,
+      "rush":      45000,
+      "search":    30000,
+      "titling":   20000,
+      "_default":  60000
+    }
   },
 
   "providers": {
