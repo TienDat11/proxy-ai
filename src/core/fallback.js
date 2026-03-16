@@ -146,6 +146,25 @@ function clearHealth() {
   modelHealth.clear();
 }
 
+/**
+ * Get the nearest recovery time across all currently-down models in the chain.
+ * Returns null if no models are down, or the minimum recoversAt timestamp.
+ * @param {string[]} chain
+ * @returns {number|null} timestamp in ms, or null
+ */
+function getNearestRecoveryMs(chain) {
+  let nearest = null;
+  for (const model of chain) {
+    const health = modelHealth.get(model);
+    if (health && health.status === 'down' && health.recoversAt) {
+      if (nearest === null || health.recoversAt < nearest) {
+        nearest = health.recoversAt;
+      }
+    }
+  }
+  return nearest;
+}
+
 module.exports = {
   markDown,
   isHealthy,
@@ -154,4 +173,5 @@ module.exports = {
   getHealthStatus,
   clearHealth,
   shouldTriggerFallback,
+  getNearestRecoveryMs,
 };

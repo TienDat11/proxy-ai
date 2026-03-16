@@ -17,9 +17,18 @@
 const express = require('express');
 const config = require('./config');
 const logger = require('./logging/logger');
+const checkpointManager = require('./core/checkpoint-manager');
 
 // Initialize logger
 logger.init(config.logging);
+
+// Initialize checkpoint manager
+checkpointManager.init({
+  enabled: config.enableCheckpoints,
+  ttlMs: config.checkpointTtlMs,
+  checkpointRoles: config.checkpointRoles,
+  maxPartialBytes: config.checkpointMaxPartialBytes,
+});
 
 // Create Express app
 const app = express();

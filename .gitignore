@@ -19,3 +19,5 @@ Thumbs.db
 
 # ─── Claude Code internal ─────────────────────────────────────────────────────
 .claude/
+.worktrees/
+docs/

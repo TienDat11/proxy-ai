@@ -37,8 +37,18 @@ const router = express.Router();
 /** Base URL for AMP management API (all non-provider passthrough). */
 const AMP_BASE_URL = (process.env.AMP_BASE_URL || config.ampBaseUrl || 'https://ampcode.com').replace(/\/$/, '');
 
-/** Passthrough timeout — 60 s cap so a slow ampcode.com doesn't hang the server. */
-const PASSTHROUGH_TIMEOUT_MS = 60_000;
+/** Routes that need extended timeout and extra debug logging. */
+const THREAD_ROUTE_RE = /\/threads|\/read_thread|\/api\/internal.*thread/i;
+
+/**
+ * Select passthrough timeout based on route type.
+ * Thread/read routes need extended timeout; normal routes use standard timeout.
+ */
+function getPassthroughTimeout(path) {
+  return THREAD_ROUTE_RE.test(path)
+    ? config.ampPassthroughThreadTimeoutMs || 600_000
+    : config.ampPassthroughTimeoutMs || 180_000;
+}
 
 // ─── Route patterns ───────────────────────────────────────────────────────────
 
@@ -934,6 +944,56 @@ async function handleExtractWebPage(req, res) {
     return res.json({ ok: true, result: { fullContent: '', excerpts: [] } });
   }
 
+  // ── SSRF guard ────────────────────────────────────────────────────────────
+  // Only allow http/https; block private/internal network destinations.
+  {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(url);
+    } catch {
+      logger.warn({ event: 'ssrf_rejected', url: url.substring(0, 100), reason: 'invalid_url' });
+      return res.json({ ok: false, error: { message: 'Invalid URL', code: 'SSRF_BLOCKED' } });
+    }
+
+    const proto = parsedUrl.protocol;
+    if (proto !== 'http:' && proto !== 'https:') {
+      logger.warn({ event: 'ssrf_rejected', url: url.substring(0, 100), reason: 'disallowed_scheme', scheme: proto });
+      return res.json({ ok: false, error: { message: `URL scheme '${proto}' is not allowed`, code: 'SSRF_BLOCKED' } });
+    }
+
+    const hostname = parsedUrl.hostname.toLowerCase();
+    // Normalise IPv6 brackets: [::1] → ::1
+    const host = hostname.startsWith('[') ? hostname.slice(1, -1) : hostname;
+
+    // Helper: check whether a dotted-decimal IPv4 address falls in a CIDR block.
+    function inCIDR(ipStr, cidrNet, cidrBits) {
+      const ipParts   = ipStr.split('.').map(Number);
+      const netParts  = cidrNet.split('.').map(Number);
+      if (ipParts.length !== 4 || ipParts.some(isNaN) || netParts.length !== 4) return false;
+      const ipNum  = (ipParts[0] << 24 | ipParts[1] << 16 | ipParts[2] << 8 | ipParts[3]) >>> 0;
+      const netNum = (netParts[0] << 24 | netParts[1] << 16 | netParts[2] << 8 | netParts[3]) >>> 0;
+      const mask   = cidrBits === 0 ? 0 : (~0 << (32 - cidrBits)) >>> 0;
+      return (ipNum & mask) === (netNum & mask);
+    }
+
+    const privateReason = (
+      host === 'localhost'                           ? 'localhost'         :
+      host === '::1'                                 ? 'ipv6_loopback'     :
+      inCIDR(host, '127.0.0.0', 8)                  ? 'loopback'          :
+      inCIDR(host, '10.0.0.0', 8)                   ? 'private_10'        :
+      inCIDR(host, '172.16.0.0', 12)                ? 'private_172'       :
+      inCIDR(host, '192.168.0.0', 16)               ? 'private_192'       :
+      inCIDR(host, '169.254.0.0', 16)               ? 'link_local'        :
+      null
+    );
+
+    if (privateReason) {
+      logger.warn({ event: 'ssrf_rejected', url: url.substring(0, 100), reason: privateReason, host });
+      return res.json({ ok: false, error: { message: `Requests to private/internal hosts are not allowed (${privateReason})`, code: 'SSRF_BLOCKED' } });
+    }
+  }
+  // ── end SSRF guard ────────────────────────────────────────────────────────
+
   try {
     const pageRes = await fetch(url, {
       headers: {
@@ -1210,10 +1270,65 @@ async function handleGoogleGenerate(req, res, googleModel, isStreaming, googleOp
 
 // ─── Helper: passthrough a raw request to ampcode.com ────────────────────────
 
+// ─── Micro-cache for high-frequency internal polling routes ──────────────────
+// These three routes are polled repeatedly by Amp CLI and are safe to cache briefly.
+// Only POST 200 JSON responses are cached; no side-effect routes are included.
+const INTERNAL_CACHE_ROUTES = {
+  'getUserInfo':            30_000,  // TTL 30 s
+  'getUserFreeTierStatus':  20_000,  // TTL 20 s
+  'threadDisplayCostInfo':  15_000,  // TTL 15 s
+};
+
+/** @type {Map<string, { body: string, contentType: string, expiresAt: number }>} */
+const internalPassthroughCache = new Map();
+
+/**
+ * Extract the cacheable route key from a URL query string, or null if not cacheable.
+ * Matches GET params like `?getUserInfo`, `?threadDisplayCostInfo=…`.
+ */
+function getInternalCacheKey(method, urlStr, responseStatus, responseContentType) {
+  if (method !== 'POST') return null;
+  if (responseStatus !== 200) return null;
+  if (typeof responseContentType !== 'string' || !responseContentType.includes('application/json')) return null;
+  const qs = urlStr.includes('?') ? urlStr.substring(urlStr.indexOf('?') + 1) : '';
+  for (const route of Object.keys(INTERNAL_CACHE_ROUTES)) {
+    if (qs === route || qs.startsWith(route + '=') || qs.startsWith(route + '&')) {
+      return route;
+    }
+  }
+  return null;
+}
+
 async function passthroughToAmp(req, res) {
   // Rebuild query string if present
   const qs = req.url.includes('?') ? req.url.substring(req.url.indexOf('?')) : '';
   const targetUrl = `${AMP_BASE_URL}${req.path}${qs}`;
+
+  // ── Micro-cache: serve repeated internal polling calls without hitting upstream ──
+  if (req.method === 'POST') {
+    const qs2 = qs.startsWith('?') ? qs.slice(1) : qs;
+    const cacheRouteKey = Object.keys(INTERNAL_CACHE_ROUTES).find(k =>
+      qs2 === k || qs2.startsWith(k + '=') || qs2.startsWith(k + '&')
+    );
+    if (cacheRouteKey) {
+      const cached = internalPassthroughCache.get(cacheRouteKey);
+      if (cached && Date.now() < cached.expiresAt) {
+        logger.info({
+          event:    'internal_passthrough_cache_hit',
+          cacheKey: cacheRouteKey,
+          ttlMs:    INTERNAL_CACHE_ROUTES[cacheRouteKey],
+        });
+        res.status(200).set('Content-Type', cached.contentType).send(cached.body);
+        return;
+      }
+      logger.info({
+        event:    'internal_passthrough_cache_miss',
+        cacheKey: cacheRouteKey,
+        ttlMs:    INTERNAL_CACHE_ROUTES[cacheRouteKey],
+      });
+    }
+  }
+  // ── end micro-cache lookup ────────────────────────────────────────────────
 
   logger.info({
     event: 'amp_passthrough',
@@ -1222,8 +1337,25 @@ async function passthroughToAmp(req, res) {
     target: targetUrl,
   });
 
+  // ── Thread-route diagnostic logging
+  const passthroughTimeoutMs = getPassthroughTimeout(req.path);
+  const isThreadRoute = THREAD_ROUTE_RE.test(req.path);
+  if (config.ampPassthroughDebugThreads && isThreadRoute) {
+    logger.info({
+      event: 'amp_passthrough_thread_debug',
+      method: req.method,
+      path: req.path,
+      query: req.query,
+      timeoutMs: passthroughTimeoutMs,
+      contentTypeIn: req.headers['content-type'] || null,
+      acceptIn: req.headers['accept'] || null,
+      hasCookie: !!req.headers['cookie'],
+      hasAuthorization: !!req.headers['authorization'],
+    });
+  }
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), PASSTHROUGH_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), passthroughTimeoutMs);
 
   try {
     const fetchOptions = {
@@ -1247,18 +1379,43 @@ async function passthroughToAmp(req, res) {
       fetchOptions.body = bodyStr;
     }
 
-    // ── Forward safe headers (do NOT forward `host` — it must be ampcode.com's host)
+    // ── Forward safe headers (do NOT forward `host` — must be ampcode.com's host)
     const forwardHeaders = [
       'anthropic-version', 'anthropic-beta',
-      'accept', 'accept-encoding', 'user-agent',
+      'accept', 'user-agent',
       'x-request-id',
+      // Session/browser headers needed for thread APIs
+      'origin', 'referer', 'accept-language',
+      'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest',
+      'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform',
     ];
     for (const h of forwardHeaders) {
       if (req.headers[h]) fetchOptions.headers[h] = req.headers[h];
     }
 
+    // ── Forward cookies (required for AMP session auth on thread routes)
+    if (config.ampPassthroughForwardCookies && req.headers['cookie']) {
+      fetchOptions.headers['cookie'] = req.headers['cookie'];
+    }
+
+    // ── Forward x-amp-* prefixed headers (AMP-specific session headers)
+    for (const [h, v] of Object.entries(req.headers)) {
+      if (h.startsWith('x-amp-') && !fetchOptions.headers[h]) {
+        fetchOptions.headers[h] = v;
+      }
+    }
+
     const upstream    = await fetch(targetUrl, fetchOptions);
     const contentType = upstream.headers.get('content-type') || '';
+
+    if (config.ampPassthroughDebugThreads && isThreadRoute) {
+      logger.info({
+        event: 'amp_passthrough_thread_debug_response',
+        path: req.path,
+        upstreamStatus: upstream.status,
+        responseContentType: contentType,
+      });
+    }
 
     if (contentType.includes('text/event-stream')) {
       res.writeHead(upstream.status, {
@@ -1284,6 +1441,16 @@ async function passthroughToAmp(req, res) {
       }
     } else {
       const body = await upstream.text();
+      // ── Micro-cache: store cacheable internal polling responses ──────────
+      const cacheKey = getInternalCacheKey(req.method, req.url, upstream.status, contentType);
+      if (cacheKey) {
+        internalPassthroughCache.set(cacheKey, {
+          body,
+          contentType: contentType || 'application/json',
+          expiresAt: Date.now() + INTERNAL_CACHE_ROUTES[cacheKey],
+        });
+      }
+      // ── end cache write ─────────────────────────────────────────────────
       res.status(upstream.status);
       if (contentType) res.set('Content-Type', contentType);
       res.send(body);
@@ -1359,12 +1526,15 @@ async function runAIRoutingPipeline({ res, req, detected, chain, primaryModel, m
 
   // 6. Request tracker
   const tracker = new RequestTracker({
-    role:           detected.role || 'unknown',
-    modelRequested: modelStr,
-    modelUsed:      model,
-    provider:       isGeminiModel(model) ? 'gemini-cli' : 'ramclouds',
-    streaming:      stream,
+    role:             detected.role || 'unknown',
+    modelRequested:   modelStr,
+    modelUsed:        model,
+    provider:         isGeminiModel(model) ? 'gemini-cli' : 'ramclouds',
+    streaming:        stream,
     requestStartTime: ingressStartTime,
+    // Propagate x-request-id from the client as parentRequestId so sub-agent/tool
+    // calls can be correlated back to the originating oracle/librarian request.
+    parentRequestId:  req.headers['x-request-id'] || null,
   });
 
   logger.info({
@@ -1422,16 +1592,20 @@ async function runAIRoutingPipeline({ res, req, detected, chain, primaryModel, m
         await streamAnthropicAsResponses({ res, model, optimizedBody, provider, timeoutMs, tracker });
       } else {
         // Non-streaming: fetch, parse Anthropic JSON, translate to Responses API format
-        const response = await proxyNonStreaming({
-          provider:  provider.name,
-          path:      '/v1/messages',
-          model,
-          chain,
-          body:      optimizedBody,
-          headers:   req.headers,
-          role:      detected.role,
-          timeoutMs,
-          tracker,
+        // Use coalescing to deduplicate identical in-flight requests (same as /messages path).
+        const response = await getOrCreateCoalescedRequest({
+          body: optimizedBody,
+          execute: () => proxyNonStreaming({
+            provider:  provider.name,
+            path:      '/v1/messages',
+            model,
+            chain,
+            body:      optimizedBody,
+            headers:   req.headers,
+            role:      detected.role,
+            timeoutMs,
+            tracker,
+          }),
         });
 
         if (response.status !== 200) {

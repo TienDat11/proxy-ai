@@ -72,6 +72,28 @@ const config = {
   enableKeepAlive: process.env.ENABLE_KEEP_ALIVE !== 'false', // default true
   enableDnsCache: process.env.ENABLE_DNS_CACHE !== 'false',   // default true
 
+  // ── Passthrough config ────────────────────────────────────────────────────────
+  ampPassthroughTimeoutMs: parseInt(process.env.AMP_PASSTHROUGH_TIMEOUT_MS || '180000', 10),
+  ampPassthroughThreadTimeoutMs: parseInt(process.env.AMP_PASSTHROUGH_THREAD_TIMEOUT_MS || '600000', 10),
+  ampPassthroughForwardCookies: process.env.AMP_PASSTHROUGH_FORWARD_COOKIES !== 'false', // default true
+  ampPassthroughDebugThreads: process.env.AMP_PASSTHROUGH_DEBUG_THREADS !== 'false',     // default true (intentional during rollout; set to 'false' to disable)
+
+  // ── Streaming retry config ─────────────────────────────────────────────────
+  streamRetryForeverWhileConnected: process.env.STREAM_RETRY_FOREVER_WHILE_CONNECTED !== 'false', // default true
+  streamRetryBackoffInitialMs: parseInt(process.env.STREAM_RETRY_BACKOFF_INITIAL_MS || '1000', 10),
+  streamRetryBackoffMaxMs: parseInt(process.env.STREAM_RETRY_BACKOFF_MAX_MS || '30000', 10),
+  streamRetryBackoffMultiplier: parseFloat(process.env.STREAM_RETRY_BACKOFF_MULTIPLIER || '2'),
+  streamRetryJitterRatio: parseFloat(process.env.STREAM_RETRY_JITTER_RATIO || '0.2'),
+  streamRetryCycleCooldownMs: parseInt(process.env.STREAM_RETRY_CYCLE_COOLDOWN_MS || '5000', 10),
+  streamMaxTotalRetryMs: parseInt(process.env.STREAM_MAX_TOTAL_RETRY_MS || '0', 10), // 0 = disabled/unbounded
+  streamControlEventsEnabled: process.env.STREAM_CONTROL_EVENTS_ENABLED !== 'false', // default true
+
+  // ── Checkpoint config ─────────────────────────────────────────────────────
+  enableCheckpoints: process.env.ENABLE_CHECKPOINTS !== 'false', // default true
+  checkpointTtlMs: parseInt(process.env.CHECKPOINT_TTL_MS || '3600000', 10), // 1 hour
+  checkpointRoles: (process.env.CHECKPOINT_ROLES || 'librarian,oracle,deep').split(',').map(s => s.trim()),
+  checkpointMaxPartialBytes: parseInt(process.env.CHECKPOINT_MAX_PARTIAL_BYTES || '262144', 10), // 256KB
+
   // Get timeout for a role
   getTimeout(role) {
     return this.timeouts[role] || this.timeouts._default || 120000;
