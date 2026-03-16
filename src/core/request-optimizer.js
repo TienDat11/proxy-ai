@@ -58,6 +58,8 @@ const ROLE_OPTIMIZATION = {
     enablePromptCache: true,
     enableToolCache: true,
     trimContext: false,
+    targetContextFillRatio: 0.80,
+    reserveOutputTokens: 12000,
   },
 
   // Librarian mode: large context for codebase analysis (claude-sonnet-4-6 = 200k ctx)
@@ -69,6 +71,8 @@ const ROLE_OPTIMIZATION = {
     enablePromptCache: true,
     enableToolCache: true,
     trimContext: false,         // NEVER trim — librarian needs full context
+    targetContextFillRatio: 0.90,
+    reserveOutputTokens: 8000,
   },
 
   // Search mode: concise results
@@ -241,6 +245,29 @@ function optimizeRequest({ body, role, model }) {
     optimized.messages = trimMessageContext(optimized.messages);
   }
 
+  // 5. CONTEXT FILL ESTIMATION — Log fill ratio and warn on underfill
+  const estimatedInputTokens =
+    estimateValueTokens(optimized.system) +
+    estimateInputTokens(optimized.messages) +
+    estimateValueTokens(optimized.tools);
+  const fillRatio = estimateFillRatio({
+    estimatedInputTokens,
+    maxTokens: opts.maxTokens || DEFAULT_OPTIMIZATION.maxTokens,
+    reserveOutputTokens: opts.reserveOutputTokens || 0,
+  });
+  const targetFillRatio = opts.targetContextFillRatio || null;
+
+  if (targetFillRatio && fillRatio < targetFillRatio) {
+    logger.warn({
+      event: 'request_underfilled',
+      role,
+      model,
+      estimatedInputTokens,
+      fillRatio,
+      targetFillRatio,
+    });
+  }
+
   // Log optimizer decisions (debug level)
   logger.debug({
     event: 'request_optimized',
@@ -252,6 +279,9 @@ function optimizeRequest({ body, role, model }) {
     trimContext: opts.trimContext,
     hasPromptCache: !!optimized.cache_control,
     hasToolCache: optimized.tools?.some(t => t.cache_control),
+    estimatedInputTokens,
+    fillRatio,
+    targetFillRatio,
   });
 
   return optimized;
@@ -300,6 +330,39 @@ function trimMessageContext(messages) {
 
     return trimmed;
   });
+}
+
+/**
+ * Estimate token count for a value using ~3.5 chars/token heuristic.
+ * @param {*} value
+ * @returns {number}
+ */
+function estimateValueTokens(value) {
+  if (!value) return 0;
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  return Math.ceil(text.length / 3.5);
+}
+
+/**
+ * Estimate total input tokens from a messages array.
+ * @param {Array} messages
+ * @returns {number}
+ */
+function estimateInputTokens(messages) {
+  return estimateValueTokens(messages);
+}
+
+/**
+ * Compute fill ratio: estimated input tokens / usable context window.
+ * @param {object} params
+ * @param {number} params.estimatedInputTokens
+ * @param {number} params.maxTokens
+ * @param {number} [params.reserveOutputTokens=0]
+ * @returns {number}
+ */
+function estimateFillRatio({ estimatedInputTokens, maxTokens, reserveOutputTokens = 0 }) {
+  const usableWindow = Math.max(maxTokens - reserveOutputTokens, 1);
+  return estimatedInputTokens / usableWindow;
 }
 
 /**
