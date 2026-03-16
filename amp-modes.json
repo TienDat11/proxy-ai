@@ -37,6 +37,7 @@
     "maxRetries": 2,
     "retryDelayMs": 500,
     "idleTimeoutMs": 90000,
+    "maxBufferBytes": 10485760,
     "idleTimeouts": {
       "smart":     90000,
       "oracle":    90000,
