@@ -214,6 +214,7 @@ async function streamWithResilience(params) {
             }
           }
           logger.info({ event: 'buffer_flushed', requestId, role, model: currentModel, chunks: flushedChunks, durationMs: Date.now() - flushStart });
+          attemptResult.responseBuffer.length = 0; // free memory immediately after flush
         }
 
         // Control event + metrics
@@ -269,6 +270,7 @@ async function streamWithResilience(params) {
       if (attemptResult.responseBuffer && attemptResult.responseBuffer.length > 0) {
         const discardedBytes = attemptResult.responseBuffer.reduce((s, c) => s + c.length, 0);
         logger.info({ event: 'buffer_discarded', requestId, role, model: currentModel, reason: attemptResult.reason, discardedChunks: attemptResult.responseBuffer.length, discardedBytes, note: 'fallback_receives_original_context' });
+        attemptResult.responseBuffer.length = 0; // free memory immediately, fallback gets original body
       }
       // In bufferMode (normal path), client never received content → not needed.
       // Only fires when bufferMode=false or overflow caused passthrough, AND
