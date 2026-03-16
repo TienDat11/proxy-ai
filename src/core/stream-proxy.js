@@ -189,10 +189,34 @@ async function streamWithResilience(params) {
       const attemptResult = await tryOneStreamAttempt({
         res, provider, path, model: currentModel, body, headers,
         role, timeoutMs, tracker, requestId, idleTimeoutMs, useCheckpoint,
+        bufferMode: true, // Buffer upstream response; flush only on success.
+                          // On failure, buffer is discarded and fallback receives
+                          // the same original body (full conversation context).
       });
 
       if (attemptResult.success) {
-        // Stream completed
+        // ── Flush buffered response to client ──────────────────────────────
+        // Model succeeded. Forward its complete, clean response to the client.
+        // This is the ONLY point where the client receives actual model content.
+        // (responseBuffer is null/empty only if overflow happened and chunks were
+        //  already streamed passthrough inline.)
+        if (attemptResult.responseBuffer && attemptResult.responseBuffer.length > 0) {
+          const flushStart = Date.now();
+          let flushedChunks = 0;
+          for (const chunk of attemptResult.responseBuffer) {
+            if (!isClientConnected(res)) break;
+            try {
+              res.write(chunk);
+              flushedChunks++;
+            } catch (writeErr) {
+              logger.warn({ event: 'buffer_flush_write_error', requestId, role, reason: writeErr.message });
+              break;
+            }
+          }
+          logger.info({ event: 'buffer_flushed', requestId, role, model: currentModel, chunks: flushedChunks, durationMs: Date.now() - flushStart });
+        }
+
+        // Control event + metrics
         if (controlEventsEnabled) {
           writeControlEvent(res, 'proxy.done', { requestId, role, model: currentModel, attempt, cycle });
         }
@@ -241,14 +265,15 @@ async function streamWithResilience(params) {
       markDown(currentModel, attemptResult.reason);
       allFailedThisSession.add(currentModel);
 
-      // ── Mid-stream synthetic close ─────────────────────────────────────────
-      // If message_start was already forwarded to the client but message_stop was
-      // NOT yet sent, the Amp client's SSE state machine is still "inside" a message.
-      // Starting a fallback model would emit another message_start → AMP CLI error:
-      // "Unexpected event order, got message_start before receiving message_stop"
-      // Fix: emit synthetic close events so the client cleanly exits the current
-      // message before the fallback model's message_start arrives.
-      if (attemptResult.messageStartSent && !attemptResult.messageStopSent && isClientConnected(res)) {
+      // Log buffer discard — fallback receives the original context untouched
+      if (attemptResult.responseBuffer && attemptResult.responseBuffer.length > 0) {
+        const discardedBytes = attemptResult.responseBuffer.reduce((s, c) => s + c.length, 0);
+        logger.info({ event: 'buffer_discarded', requestId, role, model: currentModel, reason: attemptResult.reason, discardedChunks: attemptResult.responseBuffer.length, discardedBytes, note: 'fallback_receives_original_context' });
+      }
+      // In bufferMode (normal path), client never received content → not needed.
+      // Only fires when bufferMode=false or overflow caused passthrough, AND
+      // message_start was forwarded without message_stop → fix the client FSM.
+      if (attemptResult.didWriteToClient && attemptResult.messageStartSent && !attemptResult.messageStopSent && isClientConnected(res)) {
         try {
           // Close any still-open content block
           if (attemptResult.blockOpen && attemptResult.lastBlockIndex >= 0) {
